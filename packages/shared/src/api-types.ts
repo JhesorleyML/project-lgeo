@@ -177,6 +177,8 @@ export interface BarangayAggregatedReportRow {
   barangayGeoCode: string;
   barangayName: string;
   totalHouseholds: number;
+  totalFamilies?: number;
+  multiFamilyHouseholds?: number;
   totalPopulation: number;
   totalMales: number;
   totalFemales: number;

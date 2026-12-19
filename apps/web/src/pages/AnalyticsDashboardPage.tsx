@@ -15,6 +15,7 @@ import {
   Layers,
   MapPin,
   Radar as RadarIcon,
+  Users,
   Zap,
 } from "lucide-react";
 import {
@@ -44,9 +45,14 @@ import {
 } from "@cbms/shared";
 import { useMapFilterStore } from "../store/useMapFilterStore";
 import {
+  KpiCarouselZone,
+  type DashboardKpiCardItem,
+} from "../components/dashboard/KpiCarouselZone";
+import {
   aggregateGisInfrastructureData,
   build10AxisMpiRadarData,
   buildEducationChartData,
+  buildExecutiveKpiSummary,
   buildFourPsGapChartData,
   buildGraduatedPovertyCurveData,
   buildLivelihoodChartData,
@@ -54,7 +60,6 @@ import {
   getMetricValueFromChoroplethRow,
   isCoverageMetric,
   parseChoroplethFeatures,
-  toPct,
   type DashboardTabId,
   type DashboardUnitMode,
 } from "../utils/dashboardAnalytics";
@@ -219,46 +224,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
         ? reportRows.filter((r) => r.barangayGeoCode === selectedBarangayCode)
         : reportRows;
 
-    const totalHouseholds = scopeChoropleth.reduce(
-      (s, r) => s + r.totalHouseholds,
-      0,
-    );
-    const totalPopulation = scopeChoropleth.reduce(
-      (s, r) => s + r.totalPopulation,
-      0,
-    );
-    const poorHouseholds = scopeChoropleth.reduce(
-      (s, r) => s + r.poorHouseholds,
-      0,
-    );
-    const totalOsyHh = scopeReport.reduce(
-      (s, r) => s + (r.householdsWithOsy ?? r.outOfSchoolYouthCount ?? 0),
-      0,
-    );
-    const totalUnreachedPoor = scopeReport.reduce(
-      (s, r) => s + (r.no4psPoorHouseholds ?? 0),
-      0,
-    );
-    const totalFisherfolk = scopeReport.reduce(
-      (s, r) => s + (r.fisherfolkCount ?? 0),
-      0,
-    );
-    const totalFarmer = scopeReport.reduce(
-      (s, r) => s + (r.farmerCount ?? 0),
-      0,
-    );
-
-    const avgPoorRate = toPct(poorHouseholds, totalHouseholds);
-    const avgElecRate =
-      scopeChoropleth.length > 0
-        ? scopeChoropleth.reduce((s, r) => s + r.electricity_rate, 0) /
-          scopeChoropleth.length
-        : 0;
-    const avgNetRate =
-      scopeChoropleth.length > 0
-        ? scopeChoropleth.reduce((s, r) => s + r.internet_rate, 0) /
-          scopeChoropleth.length
-        : 0;
+    const totals = buildExecutiveKpiSummary(scopeChoropleth, scopeReport);
 
     const ranked = [...choroplethRows]
       .map((r) => ({
@@ -293,19 +259,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
         : "All San Jose (12 Barangays)",
       rankedChoroplethBars: ranked,
       municipalMetricMean: meanVal,
-      totals: {
-        totalHouseholds,
-        totalPopulation,
-        poorHouseholds,
-        avgPoorRate: avgPoorRate.toFixed(1),
-        avgElecRate: avgElecRate.toFixed(1),
-        avgNetRate: avgNetRate.toFixed(1),
-        totalOsyHh,
-        osyRate: toPct(totalOsyHh, totalHouseholds).toFixed(1),
-        totalUnreachedPoor,
-        totalFisherfolk,
-        totalFarmer,
-      },
+      totals,
     };
   }, [
     choroplethRows,
@@ -391,6 +345,102 @@ export const AnalyticsDashboardPage: React.FC = () => {
   const handleToggleBarangayScope = (code: string) => {
     setSelectedBarangayCode((prev) => (prev === code ? "ALL" : code));
   };
+
+  // Extensible data-driven KPI cards rendered in the horizontally scrollable KPIZone
+  const kpiCards = useMemo<readonly DashboardKpiCardItem[]>(
+    () => [
+      {
+        id: "enumerated_households",
+        title: "Enumerated Households",
+        icon: Home,
+        iconClassName: "text-sky-400",
+        value: totals.totalHouseholds.toLocaleString(),
+        valueClassName: "text-white",
+        subtitle: `Pop: ${totals.totalPopulation.toLocaleString()} (${selectedBarangayName})`,
+      },
+      {
+        id: "total_families",
+        title: "Total Families",
+        icon: Users,
+        iconClassName: "text-indigo-400",
+        value: (
+          <>
+            {totals.totalFamilies.toLocaleString()}{" "}
+            <span className="text-sm font-normal text-slate-400">
+              ({totals.avgFamiliesPerHh}/HH)
+            </span>
+          </>
+        ),
+        valueClassName: "text-indigo-400",
+        subtitle: `Multi-Family HH: ${totals.multiFamilyHouseholds.toLocaleString()} (${totals.multiFamilyRate}%) · Sec B`,
+      },
+      {
+        id: "poverty_4ps_gap",
+        title: "Poverty & 4Ps Gap",
+        icon: AlertTriangle,
+        iconClassName: "text-rose-400",
+        value: `${totals.avgPoorRate}%`,
+        valueClassName: "text-rose-400",
+        subtitle: `${totals.poorHouseholds.toLocaleString()} Poor HH (${totals.totalUnreachedPoor.toLocaleString()} without 4Ps)`,
+      },
+      {
+        id: "out_of_school_youth",
+        title: "Out-of-School Youth (OSY)",
+        icon: GraduationCap,
+        iconClassName: "text-amber-400",
+        value: (
+          <>
+            {totals.totalOsyHh.toLocaleString()} HH{" "}
+            <span className="text-sm font-normal text-slate-400">
+              ({totals.osyRate}%)
+            </span>
+          </>
+        ),
+        valueClassName: "text-amber-400",
+        subtitle: `Age 6–24 (Sec D) · Non-Literate: ${totals.totalNonLiterateHh.toLocaleString()} HH (${totals.nonLiterateRate}%)`,
+      },
+      {
+        id: "primary_livelihood",
+        title: "Primary Livelihood",
+        icon: Briefcase,
+        iconClassName: "text-sky-400",
+        value: (
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <span className="text-sky-400">
+              {totals.totalFisherfolk.toLocaleString()}
+              <span className="ml-1 text-xs font-medium text-slate-400">
+                Fish
+              </span>
+            </span>
+            <span className="text-base font-normal text-slate-500">/</span>
+            <span className="text-emerald-400">
+              {totals.totalFarmer.toLocaleString()}
+              <span className="ml-1 text-xs font-medium text-slate-400">
+                Farm
+              </span>
+            </span>
+          </div>
+        ),
+        valueClassName: "text-white",
+        subtitle: `Fisherfolk (${totals.fisherfolkRate}% HH) · Farmers (${totals.farmerRate}% HH) · Sec E`,
+      },
+      {
+        id: "power_digital_access",
+        title: "Power & Digital Access",
+        icon: Zap,
+        iconClassName: "text-emerald-400",
+        value: (
+          <div className="flex items-baseline gap-2">
+            <span>{totals.avgElecRate}%</span>
+            <span className="text-sky-400">/ {totals.avgNetRate}% Net</span>
+          </div>
+        ),
+        valueClassName: "text-emerald-400",
+        subtitle: "Electricity (Sec O) & Home Internet (Sec K)",
+      },
+    ],
+    [totals, selectedBarangayName],
+  );
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
@@ -527,67 +577,8 @@ export const AnalyticsDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 2. PERSISTENT TOP-LINE KPI ROW (4 Cards Max - Dynamically Scoped) */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Enumerated Households</span>
-            <Home className="h-4 w-4 text-sky-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-white">
-            {totals.totalHouseholds.toLocaleString()}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            Pop: {totals.totalPopulation.toLocaleString()} (
-            {selectedBarangayName})
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Poverty & 4Ps Gap</span>
-            <AlertTriangle className="h-4 w-4 text-rose-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-rose-400">
-            {totals.avgPoorRate}%
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            {totals.poorHouseholds.toLocaleString()} Poor HH (
-            {totals.totalUnreachedPoor.toLocaleString()} without 4Ps)
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Out-of-School Youth & Primary Livelihood</span>
-            <GraduationCap className="h-4 w-4 text-amber-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-amber-400">
-            {totals.totalOsyHh.toLocaleString()} HH{" "}
-            <span className="text-sm font-normal text-slate-400">
-              ({totals.osyRate}%)
-            </span>
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            Fisherfolk: {totals.totalFisherfolk.toLocaleString()} HH · Farmers:{" "}
-            {totals.totalFarmer.toLocaleString()} HH
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Power & Digital Access</span>
-            <Zap className="h-4 w-4 text-emerald-400" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2 text-2xl font-bold text-emerald-400">
-            <span>{totals.avgElecRate}%</span>
-            <span className="text-sky-400">/ {totals.avgNetRate}% Net</span>
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            Electricity (Sec O) & Home Internet (Sec K)
-          </div>
-        </div>
-      </div>
+      {/* 2. PERSISTENT TOP-LINE KPI ZONE (Horizontally Scrollable — Extensible for Additional KPI Cards) */}
+      <KpiCarouselZone items={kpiCards} themeMode={themeMode} />
 
       {/* 3. TABBED ANALYTICAL CONTAINER (Hybrid Progressive Disclosure: Strictly 2 Charts Per Active Tab) */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">

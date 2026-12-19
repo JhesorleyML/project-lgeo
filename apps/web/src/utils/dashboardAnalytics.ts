@@ -698,3 +698,190 @@ export function buildYoYComparisonRows(
     avgDelta,
   };
 }
+
+export interface KpiScrollState {
+  hasOverflow: boolean;
+  canScrollLeft: boolean;
+  canScrollRight: boolean;
+}
+
+/**
+ * Computes horizontal overflow and edge-navigation state for the Executive Dashboard KPI strip.
+ * Uses a small pixel tolerance (default 2px) to absorb sub-pixel browser layout rounding.
+ */
+export function computeKpiScrollState(
+  scrollLeft: number,
+  clientWidth: number,
+  scrollWidth: number,
+  tolerancePx = 2,
+): KpiScrollState {
+  const safeClientWidth = Number.isFinite(clientWidth) ? Math.max(0, clientWidth) : 0;
+  const safeScrollWidth = Number.isFinite(scrollWidth) ? Math.max(0, scrollWidth) : 0;
+  const safeScrollLeft = Number.isFinite(scrollLeft) ? Math.max(0, scrollLeft) : 0;
+  const safeTolerance = Number.isFinite(tolerancePx) ? Math.max(0, tolerancePx) : 2;
+
+  const maxScrollLeft = Math.max(0, safeScrollWidth - safeClientWidth);
+  const hasOverflow = safeClientWidth > 0 && maxScrollLeft > safeTolerance;
+
+  if (!hasOverflow) {
+    return {
+      hasOverflow: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+    };
+  }
+
+  return {
+    hasOverflow: true,
+    canScrollLeft: safeScrollLeft > safeTolerance,
+    canScrollRight: safeScrollLeft < maxScrollLeft - safeTolerance,
+  };
+}
+
+/**
+ * Computes the clamped next scrollLeft position when clicking Left/Right KPI carousel buttons.
+ */
+export function computeNextKpiScrollLeft(
+  currentScrollLeft: number,
+  clientWidth: number,
+  scrollWidth: number,
+  direction: "left" | "right",
+  stepPx?: number,
+): number {
+  const safeClientWidth = Number.isFinite(clientWidth) ? Math.max(0, clientWidth) : 0;
+  const safeScrollWidth = Number.isFinite(scrollWidth) ? Math.max(0, scrollWidth) : 0;
+  const safeCurrent = Number.isFinite(currentScrollLeft) ? Math.max(0, currentScrollLeft) : 0;
+
+  const maxScrollLeft = Math.max(0, safeScrollWidth - safeClientWidth);
+  if (maxScrollLeft <= 0 || safeClientWidth <= 0) return 0;
+
+  const delta =
+    stepPx !== undefined && Number.isFinite(stepPx) && stepPx > 0
+      ? stepPx
+      : Math.max(240, Math.round(safeClientWidth * 0.75));
+
+  const rawTarget = direction === "right" ? safeCurrent + delta : safeCurrent - delta;
+  return Math.min(maxScrollLeft, Math.max(0, rawTarget));
+}
+
+export interface ExecutiveKpiSummary {
+  totalHouseholds: number;
+  totalFamilies: number;
+  multiFamilyHouseholds: number;
+  multiFamilyRate: string;
+  avgFamiliesPerHh: string;
+  totalPopulation: number;
+  poorHouseholds: number;
+  avgPoorRate: string;
+  avgElecRate: string;
+  avgNetRate: string;
+  totalOsyHh: number;
+  osyRate: string;
+  totalNonLiterateHh: number;
+  nonLiterateRate: string;
+  totalUnreachedPoor: number;
+  totalFisherfolk: number;
+  fisherfolkRate: string;
+  totalFarmer: number;
+  farmerRate: string;
+}
+
+/**
+ * Computes scoped Executive Dashboard headline KPI counts and normalized rates
+ * without double-counting overlapping member-derived household indicators
+ * (e.g., households with both a Fisherfolk and a Farmer member).
+ */
+export function buildExecutiveKpiSummary(
+  scopeChoropleth: readonly DashboardChoroplethRow[],
+  scopeReport: readonly BarangayAggregatedReportRow[],
+): ExecutiveKpiSummary {
+  const choroplethHouseholds = scopeChoropleth.reduce(
+    (s, r) => s + r.totalHouseholds,
+    0,
+  );
+  const reportHouseholds = scopeReport.reduce(
+    (s, r) => s + r.totalHouseholds,
+    0,
+  );
+  const totalHouseholds =
+    choroplethHouseholds > 0 ? choroplethHouseholds : reportHouseholds;
+  const reportDenominator =
+    reportHouseholds > 0 ? reportHouseholds : totalHouseholds;
+
+  const totalFamilies = scopeReport.reduce(
+    (s, r) => s + (r.totalFamilies ?? 0),
+    0,
+  );
+  const multiFamilyHouseholds = scopeReport.reduce(
+    (s, r) => s + (r.multiFamilyHouseholds ?? 0),
+    0,
+  );
+  const avgFamiliesPerHh =
+    reportDenominator > 0
+      ? (totalFamilies / reportDenominator).toFixed(2)
+      : "0.00";
+
+  const totalPopulation =
+    choroplethHouseholds > 0
+      ? scopeChoropleth.reduce((s, r) => s + r.totalPopulation, 0)
+      : scopeReport.reduce((s, r) => s + r.totalPopulation, 0);
+  const poorHouseholds =
+    choroplethHouseholds > 0
+      ? scopeChoropleth.reduce((s, r) => s + r.poorHouseholds, 0)
+      : scopeReport.reduce((s, r) => s + r.poorHouseholds, 0);
+
+  const totalOsyHh = scopeReport.reduce(
+    (s, r) => s + (r.householdsWithOsy ?? r.outOfSchoolYouthCount ?? 0),
+    0,
+  );
+  const totalNonLiterateHh = scopeReport.reduce(
+    (s, r) => s + (r.nonLiterateCount ?? 0),
+    0,
+  );
+  const totalUnreachedPoor = scopeReport.reduce(
+    (s, r) => s + (r.no4psPoorHouseholds ?? 0),
+    0,
+  );
+  const totalFisherfolk = scopeReport.reduce(
+    (s, r) => s + (r.fisherfolkCount ?? 0),
+    0,
+  );
+  const totalFarmer = scopeReport.reduce(
+    (s, r) => s + (r.farmerCount ?? 0),
+    0,
+  );
+
+  const avgPoorRate = toPct(poorHouseholds, totalHouseholds);
+  const avgElecRate =
+    scopeChoropleth.length > 0
+      ? scopeChoropleth.reduce((s, r) => s + r.electricity_rate, 0) /
+        scopeChoropleth.length
+      : 0;
+  const avgNetRate =
+    scopeChoropleth.length > 0
+      ? scopeChoropleth.reduce((s, r) => s + r.internet_rate, 0) /
+        scopeChoropleth.length
+      : 0;
+
+  return {
+    totalHouseholds,
+    totalFamilies,
+    multiFamilyHouseholds,
+    multiFamilyRate: toPct(multiFamilyHouseholds, reportDenominator).toFixed(1),
+    avgFamiliesPerHh,
+    totalPopulation,
+    poorHouseholds,
+    avgPoorRate: avgPoorRate.toFixed(1),
+    avgElecRate: avgElecRate.toFixed(1),
+    avgNetRate: avgNetRate.toFixed(1),
+    totalOsyHh,
+    osyRate: toPct(totalOsyHh, reportDenominator).toFixed(1),
+    totalNonLiterateHh,
+    nonLiterateRate: toPct(totalNonLiterateHh, reportDenominator).toFixed(1),
+    totalUnreachedPoor,
+    totalFisherfolk,
+    fisherfolkRate: toPct(totalFisherfolk, reportDenominator).toFixed(1),
+    totalFarmer,
+    farmerRate: toPct(totalFarmer, reportDenominator).toFixed(1),
+  };
+}

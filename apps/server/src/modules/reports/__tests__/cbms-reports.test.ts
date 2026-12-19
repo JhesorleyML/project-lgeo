@@ -13,6 +13,7 @@ import {
 } from '@cbms/shared';
 import {
   buildSampleReportData,
+  countHouseholdFamiliesFromB02,
   generateCsvReportString,
   generateExcelReportBuffer,
   getHouseholdIndicatorSqlPredicate,
@@ -309,5 +310,39 @@ describe('CBMS 8-Dimension Report Engine, Selective Section Joins & Tiered RBAC'
     assert.equal(xlsxBuffer[0], 0x50);
     assert.equal(xlsxBuffer[1], 0x4b);
     assert.ok(xlsxBuffer.byteLength > 2000);
+  });
+
+  it('counts nuclear families per household using b02_relation_to_nuclear_family_head IN (0, 1) and reports barangay family totals', () => {
+    // Single nuclear family: Head (1), Spouse (2), Children (4, 5) => 1 family
+    assert.equal(countHouseholdFamiliesFromB02([1, 2, 4, 5]), 1);
+
+    // Single-person / independent nuclear unit: b02 = 0 => 1 family
+    assert.equal(countHouseholdFamiliesFromB02([0]), 1);
+
+    // Multi-family household: 2 nuclear heads (1, 1) + 1 independent unit (0) + non-heads (2, 4, 5, 10) => 3 families
+    assert.equal(countHouseholdFamiliesFromB02([1, 2, 4, 1, 2, 5, 0, 10]), 3);
+
+    // Fallback to Col 120 (number_of_nuclear_families) only when no b02 IN (0, 1) responses exist
+    assert.equal(countHouseholdFamiliesFromB02([2, 4, null, undefined], 2), 2);
+    assert.equal(countHouseholdFamiliesFromB02([], 1), 1);
+    assert.equal(countHouseholdFamiliesFromB02([], null), 0);
+
+    // Sample BARANGAY_SUMMARY includes non-zero totalFamilies >= totalHouseholds and multiFamilyHouseholds
+    const summaryQuery = ReportFilterQuerySchema.parse({
+      surveyYear: 2024,
+      reportType: 'BARANGAY_SUMMARY',
+      barangayGeoCode: 'ALL',
+      criteria: '',
+      matchMode: 'all',
+    });
+    const summaryData = buildSampleReportData(summaryQuery, true);
+    assert.equal(summaryData.barangayRows?.length, 12);
+    for (const row of summaryData.barangayRows ?? []) {
+      assert.ok(
+        (row.totalFamilies ?? 0) >= row.totalHouseholds,
+        `Expected totalFamilies >= totalHouseholds for ${row.barangayName}`,
+      );
+      assert.ok((row.multiFamilyHouseholds ?? 0) >= 0);
+    }
   });
 });

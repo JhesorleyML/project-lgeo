@@ -200,6 +200,26 @@ const SAN_JOSE_BARANGAYS: readonly SanJoseBarangaySeed[] = [
 ];
 
 /**
+ * Computes the number of nuclear families inside a single household using PSA CBMS Section B:
+ * each member with `b02_relation_to_nuclear_family_head IN (0, 1)` counts as 1 family unit
+ * (`1` = Head of nuclear family, `0` = Single/independent nuclear unit).
+ * Falls back to Col 120 (`number_of_nuclear_families`) only if no member `b02` responses exist.
+ */
+export function countHouseholdFamiliesFromB02(
+  b02Values: readonly (number | null | undefined)[],
+  fallbackCol120?: number | null,
+): number {
+  const fromB02 = b02Values.reduce<number>(
+    (count, code) => (code === 0 || code === 1 ? count + 1 : count),
+    0,
+  );
+  if (fromB02 > 0) return fromB02;
+  return fallbackCol120 !== null && fallbackCol120 !== undefined && fallbackCol120 > 0
+    ? fallbackCol120
+    : 0;
+}
+
+/**
  * Returns a parameterized-safe SQL boolean predicate for a given ReportIndicatorId
  * when evaluated at the HOUSEHOLD grain (using EXISTS semijoins for member-level tables
  * per AGENTS.md §5: "ALWAYS use EXISTS semijoins for Member-Level (Sections A-E) filters on Household queries").
@@ -912,10 +932,15 @@ export function buildSampleReportData(
           ? Number(((matchingHouseholds / totalHouseholds) * 100).toFixed(1))
           : 0;
 
+      const multiFamilyHouseholds = Math.round(totalHouseholds * 0.154);
+      const totalFamilies = totalHouseholds + Math.round(multiFamilyHouseholds * 1.25);
+
       return {
         barangayGeoCode: b.barangayGeoCode,
         barangayName: b.barangayName,
         totalHouseholds,
+        totalFamilies,
+        multiFamilyHouseholds,
         totalPopulation,
         totalMales,
         totalFemales,
@@ -1111,6 +1136,8 @@ export async function executeReportQuery(
           b.barangay_geo_code,
           b.name AS barangay_name,
           COUNT(DISTINCT h.id)::int AS total_households,
+          COALESCE(MAX(fam_agg.total_families), 0)::int AS total_families,
+          COALESCE(MAX(fam_agg.multi_family_households), 0)::int AS multi_family_households,
           COALESCE(SUM(h.hh_size), 0)::int AS total_population,
           COALESCE(SUM(h.number_of_males), 0)::int AS total_males,
           COALESCE(SUM(h.number_of_females), 0)::int AS total_females,
@@ -1152,6 +1179,34 @@ export async function executeReportQuery(
         LEFT JOIN public.household_assets ha ON ha.household_id = h.id
         LEFT JOIN public.household_connectivity_safety hcs ON hcs.household_id = h.id
         LEFT JOIN public.household_disaster_shocks hds ON hds.household_id = h.id
+        LEFT JOIN (
+          SELECT
+            h_fam.barangay_geo_code,
+            COALESCE(SUM(h_fam.fam_count), 0)::int AS total_families,
+            COUNT(*) FILTER (WHERE h_fam.fam_count > 1)::int AS multi_family_households
+          FROM (
+            SELECT
+              h2.id,
+              h2.barangay_geo_code,
+              COALESCE(
+                NULLIF(
+                  COUNT(mdo.member_id) FILTER (
+                    WHERE mdo.b02_relation_to_nuclear_family_head IN (0, 1)
+                  ),
+                  0
+                ),
+                COALESCE(h2.number_of_nuclear_families, 0)
+              )::int AS fam_count
+            FROM public.households h2
+            JOIN public.survey_years sy2
+              ON sy2.id = h2.survey_year_id
+             AND sy2.survey_year = $1
+            LEFT JOIN public.household_members hm2 ON hm2.household_id = h2.id
+            LEFT JOIN public.member_demographics_other mdo ON mdo.member_id = hm2.id
+            GROUP BY h2.id, h2.barangay_geo_code, h2.number_of_nuclear_families
+          ) h_fam
+          GROUP BY h_fam.barangay_geo_code
+        ) fam_agg ON fam_agg.barangay_geo_code = b.barangay_geo_code
         WHERE 1=1 ${brgyClause} ${brgySearchClause}
         GROUP BY b.barangay_geo_code, b.name
         ORDER BY b.barangay_geo_code ASC;
@@ -1203,6 +1258,8 @@ export async function executeReportQuery(
         barangayGeoCode: String(r.barangay_geo_code),
         barangayName: String(r.barangay_name),
         totalHouseholds: totalHh,
+        totalFamilies: Number(r.total_families ?? 0),
+        multiFamilyHouseholds: Number(r.multi_family_households ?? 0),
         totalPopulation: Number(r.total_population ?? 0),
         totalMales: Number(r.total_males ?? 0),
         totalFemales: Number(r.total_females ?? 0),

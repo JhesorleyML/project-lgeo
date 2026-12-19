@@ -5,11 +5,14 @@ import {
   aggregateGisInfrastructureData,
   build10AxisMpiRadarData,
   buildEducationChartData,
+  buildExecutiveKpiSummary,
   buildFourPsGapChartData,
   buildGraduatedPovertyCurveData,
   buildLivelihoodChartData,
   buildVulnerableSectorBars,
   buildYoYComparisonRows,
+  computeKpiScrollState,
+  computeNextKpiScrollLeft,
   getMetricValueFromChoroplethRow,
   parseChoroplethFeatures,
 } from "../dashboardAnalytics.js";
@@ -19,6 +22,8 @@ const MOCK_BARANGAY_REPORT_ROWS: readonly BarangayAggregatedReportRow[] = [
     barangayGeoCode: "1608506001",
     barangayName: "Aurelio",
     totalHouseholds: 612,
+    totalFamilies: 734,
+    multiFamilyHouseholds: 98,
     totalPopulation: 2685,
     totalMales: 1375,
     totalFemales: 1310,
@@ -58,6 +63,8 @@ const MOCK_BARANGAY_REPORT_ROWS: readonly BarangayAggregatedReportRow[] = [
     barangayGeoCode: "1608506002",
     barangayName: "Cuarinta",
     totalHouseholds: 384,
+    totalFamilies: 402,
+    multiFamilyHouseholds: 16,
     totalPopulation: 1710,
     totalMales: 875,
     totalFemales: 835,
@@ -311,5 +318,160 @@ describe("Web-GIS Dashboard Visualizations & Anti-Clutter Analytics Transformati
     );
     assert.equal(yoyNet.rows[0]!.delta, 10.5);
     assert.equal(yoyNet.rows[0]!.isPositiveOutcome, true);
+  });
+
+  it("computes horizontal KPI carousel overflow and edge affordance states accurately", () => {
+    // 4 cards fitting exact desktop container width (1152px): no overflow
+    assert.deepEqual(computeKpiScrollState(0, 1152, 1152), {
+      hasOverflow: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+    });
+
+    // Sub-pixel rounding within 2px tolerance should not trigger false overflow
+    assert.deepEqual(computeKpiScrollState(0, 1152, 1153.5), {
+      hasOverflow: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+    });
+
+    // 6 cards overflowing (scrollWidth = 1736, clientWidth = 1152, maxScrollLeft = 584)
+    // Start edge (0 and within tolerance)
+    assert.deepEqual(computeKpiScrollState(0, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: false,
+      canScrollRight: true,
+    });
+    assert.deepEqual(computeKpiScrollState(1.5, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: false,
+      canScrollRight: true,
+    });
+
+    // Mid-scroll: both left and right arrows active
+    assert.deepEqual(computeKpiScrollState(292, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: true,
+      canScrollRight: true,
+    });
+
+    // End edge (exact and within 2px tolerance)
+    assert.deepEqual(computeKpiScrollState(584, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: true,
+      canScrollRight: false,
+    });
+    assert.deepEqual(computeKpiScrollState(582.5, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: true,
+      canScrollRight: false,
+    });
+
+    // Defensive edge cases: collapsed container, negative rubber-band overscroll, non-finite numbers
+    assert.deepEqual(computeKpiScrollState(0, 0, 1736), {
+      hasOverflow: false,
+      canScrollLeft: false,
+      canScrollRight: false,
+    });
+    assert.deepEqual(computeKpiScrollState(-12, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: false,
+      canScrollRight: true,
+    });
+    assert.deepEqual(computeKpiScrollState(Number.NaN, 1152, 1736), {
+      hasOverflow: true,
+      canScrollLeft: false,
+      canScrollRight: true,
+    });
+  });
+
+  it("computes clamped next horizontal scroll positions for Left/Right KPI carousel navigation", () => {
+    // Explicit 1-card step (276px card + 16px gap = 292px) across 6 cards (maxScrollLeft = 584)
+    assert.equal(computeNextKpiScrollLeft(0, 1152, 1736, "right", 292), 292);
+    assert.equal(computeNextKpiScrollLeft(292, 1152, 1736, "right", 292), 584);
+    assert.equal(computeNextKpiScrollLeft(450, 1152, 1736, "right", 292), 584);
+
+    // Stepping left and clamping cleanly at 0
+    assert.equal(computeNextKpiScrollLeft(584, 1152, 1736, "left", 292), 292);
+    assert.equal(computeNextKpiScrollLeft(120, 1152, 1736, "left", 292), 0);
+
+    // Default responsive step (~75% of clientWidth, minimum 240px)
+    assert.equal(computeNextKpiScrollLeft(0, 800, 2000, "right"), 600);
+    assert.equal(computeNextKpiScrollLeft(0, 280, 1000, "right"), 240);
+
+    // No-overflow or zero-width container always resolves to 0
+    assert.equal(computeNextKpiScrollLeft(0, 1152, 1152, "right", 292), 0);
+    assert.equal(computeNextKpiScrollLeft(100, 0, 1736, "right", 292), 0);
+  });
+
+  it("computes accurate scoped Executive KPI summary for separated Out-of-School Youth and Primary Livelihood cards", () => {
+    const parsedChoropleth = parseChoroplethFeatures(mockChoroplethFeatures);
+
+    // Municipal scope (both barangays: 612 + 384 = 996 HH)
+    const municipal = buildExecutiveKpiSummary(
+      parsedChoropleth,
+      MOCK_BARANGAY_REPORT_ROWS,
+    );
+    assert.equal(municipal.totalHouseholds, 996);
+    assert.equal(municipal.totalFamilies, 1136);
+    assert.equal(municipal.multiFamilyHouseholds, 114);
+    assert.equal(municipal.multiFamilyRate, "11.4");
+    assert.equal(municipal.avgFamiliesPerHh, "1.14");
+    assert.equal(municipal.totalPopulation, 4395);
+    assert.equal(municipal.poorHouseholds, 354);
+    assert.equal(municipal.avgPoorRate, "35.5");
+    assert.equal(municipal.totalUnreachedPoor, 69);
+
+    // Separated Card 3: Out-of-School Youth (OSY) + Non-Literate HH
+    assert.equal(municipal.totalOsyHh, 119);
+    assert.equal(municipal.osyRate, "11.9");
+    assert.equal(municipal.totalNonLiterateHh, 57);
+    assert.equal(municipal.nonLiterateRate, "5.7");
+
+    // Separated Card 4: Primary Livelihood (independent HH counts & rates — no double counting)
+    assert.equal(municipal.totalFisherfolk, 223);
+    assert.equal(municipal.fisherfolkRate, "22.4");
+    assert.equal(municipal.totalFarmer, 162);
+    assert.equal(municipal.farmerRate, "16.3");
+
+    // Single-Barangay cross-filter scope (Cuarinta: 384 HH)
+    const cuarinta = buildExecutiveKpiSummary(
+      parsedChoropleth.filter((r) => r.barangayGeoCode === "1608506002"),
+      MOCK_BARANGAY_REPORT_ROWS.filter(
+        (r) => r.barangayGeoCode === "1608506002",
+      ),
+    );
+    assert.equal(cuarinta.totalHouseholds, 384);
+    assert.equal(cuarinta.totalFamilies, 402);
+    assert.equal(cuarinta.multiFamilyHouseholds, 16);
+    assert.equal(cuarinta.multiFamilyRate, "4.2");
+    assert.equal(cuarinta.avgFamiliesPerHh, "1.05");
+    assert.equal(cuarinta.totalOsyHh, 58);
+    assert.equal(cuarinta.osyRate, "15.1");
+    assert.equal(cuarinta.totalNonLiterateHh, 29);
+    assert.equal(cuarinta.nonLiterateRate, "7.6");
+    assert.equal(cuarinta.totalFisherfolk, 105);
+    assert.equal(cuarinta.fisherfolkRate, "27.3");
+    assert.equal(cuarinta.totalFarmer, 74);
+    assert.equal(cuarinta.farmerRate, "19.3");
+
+    // Empty dataset guard (0 uploaded households => 0 counts and 0.0% rates, never NaN)
+    const empty = buildExecutiveKpiSummary([], []);
+    assert.equal(empty.totalHouseholds, 0);
+    assert.equal(empty.totalFamilies, 0);
+    assert.equal(empty.multiFamilyHouseholds, 0);
+    assert.equal(empty.multiFamilyRate, "0.0");
+    assert.equal(empty.avgFamiliesPerHh, "0.00");
+    assert.equal(empty.osyRate, "0.0");
+    assert.equal(empty.nonLiterateRate, "0.0");
+    assert.equal(empty.fisherfolkRate, "0.0");
+    assert.equal(empty.farmerRate, "0.0");
+
+    // Partial load fallback: reportRows loaded before choroplethRows still computes accurate rates
+    const reportOnly = buildExecutiveKpiSummary([], MOCK_BARANGAY_REPORT_ROWS);
+    assert.equal(reportOnly.totalHouseholds, 996);
+    assert.equal(reportOnly.osyRate, "11.9");
+    assert.equal(reportOnly.fisherfolkRate, "22.4");
+    assert.equal(reportOnly.farmerRate, "16.3");
   });
 });

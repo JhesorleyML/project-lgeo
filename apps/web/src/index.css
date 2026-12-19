@@ -168,3 +168,40 @@ html[data-theme='light'] input[type='email'],
 html[data-theme='light'] input[type='password'] {
   color: #0f172a;
 }
+
+/* --------------------------------------------------------------------------
+   5. Slim Horizontal Scrollbar for Executive Dashboard KPI Carousel
+   -------------------------------------------------------------------------- */
+.kpi-horizontal-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.4) transparent;
+}
+
+.kpi-horizontal-scroll::-webkit-scrollbar {
+  height: 5px;
+}
+
+.kpi-horizontal-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.kpi-horizontal-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.4);
+  border-radius: 9999px;
+}
+
+.kpi-horizontal-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.7);
+}
+
+html[data-theme='light'] .kpi-horizontal-scroll {
+  scrollbar-color: rgba(148, 163, 184, 0.55) transparent;
+}
+
+html[data-theme='light'] .kpi-horizontal-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.55);
+}
+
+html[data-theme='light'] .kpi-horizontal-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.85);
+}
