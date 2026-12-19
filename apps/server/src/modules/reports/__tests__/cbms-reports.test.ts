@@ -253,6 +253,34 @@ describe('CBMS 8-Dimension Report Engine, Selective Section Joins & Tiered RBAC'
         `Expected every member in Senior Citizen MEMBER_ROSTER to have age >= 60, got ${m.age}`,
       );
     }
+
+    // Member Roster filtered to Adults Aged 18+ (adult_18_plus) returns ONLY members with age >= 18
+    assert.equal(
+      getHouseholdIndicatorSqlPredicate('adult_18_plus'),
+      'EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 18)',
+    );
+    assert.equal(
+      getMemberIndicatorSqlPredicate('adult_18_plus'),
+      'COALESCE(mdc.a05_age, 0) >= 18',
+    );
+
+    const adultMemQuery = ReportFilterQuerySchema.parse({
+      surveyYear: 2024,
+      reportType: 'MEMBER_ROSTER',
+      barangayGeoCode: 'ALL',
+      criteria: 'adult_18_plus,poor',
+      matchMode: 'all',
+    });
+    const adultMemResult = buildSampleReportData(adultMemQuery, true);
+    assert.ok((adultMemResult.memberRows?.length ?? 0) > 0);
+    for (const m of adultMemResult.memberRows ?? []) {
+      assert.equal(m.householdPoor, true);
+      assert.equal(m.matchedIndicators.includes('adult_18_plus'), true);
+      assert.ok(
+        m.age >= 18,
+        `Expected every member in Adult (Age >= 18) MEMBER_ROSTER to have age >= 18, got ${m.age}`,
+      );
+    }
   });
 
   it('generates valid UTF-8 BOM CSV and Excel (.xlsx) Buffers with dynamic indicator columns', async () => {

@@ -353,7 +353,7 @@ export const CbmsAiAssistantDrawer: React.FC = () => {
 
   return (
     <>
-      {/* Floating Launcher Pill when Drawer is Closed */}
+      {/* [ROLLBACK BACKUP] Original Wide Pill Launcher:
       {!isAiDrawerOpen && (
         <button
           type="button"
@@ -365,6 +365,40 @@ export const CbmsAiAssistantDrawer: React.FC = () => {
           <span>CBMS AI Analyst</span>
           <span className="rounded-md bg-emerald-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200 ring-1 ring-emerald-400/40">
             Zero-PII
+          </span>
+        </button>
+      )}
+      */}
+
+      {/* Minimalist San Jose Green Circular Glassmorphic FAB -> Expands to "Ask Jose" on Hover */}
+      {!isAiDrawerOpen && (
+        <button
+          type="button"
+          onClick={toggleAiDrawer}
+          aria-label="Ask Jose — Open CBMS AI Decision Support Analyst (Zero-PII RA 10173)"
+          title="Ask Jose — San Jose CBMS AI Decision Support Analyst (Zero-PII)"
+          className={`group fixed z-50 flex h-12 items-center justify-center rounded-full border border-emerald-500/50 bg-slate-900/90 bg-gradient-to-br from-emerald-950/85 via-slate-900/95 to-emerald-900/60 px-3.5 text-emerald-400 shadow-xl shadow-emerald-950/60 backdrop-blur-md transition-all duration-300 ease-out hover:border-emerald-400 hover:from-emerald-900/90 hover:via-slate-900/95 hover:to-emerald-800/70 hover:text-emerald-200 hover:shadow-emerald-500/25 focus:outline-none focus:ring-2 focus:ring-emerald-400/60 ${
+            activePage === "map" ? "right-4 bottom-16" : "right-5 bottom-5"
+          }`}
+        >
+          {/* Active Zero-PII Emerald Status Dot */}
+          <span
+            className="absolute -top-0.5 -right-0.5 flex h-3 w-3 items-center justify-center"
+            aria-hidden="true"
+          >
+            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-40 duration-1000" />
+            <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-950" />
+          </span>
+
+          {/* Bot + Tiny Sparkle Icon */}
+          <span className="relative flex h-5 w-5 shrink-0 items-center justify-center">
+            <Bot className="h-5 w-5 text-emerald-400 transition-transform duration-300 group-hover:scale-105 group-hover:text-emerald-300" />
+            <Sparkles className="absolute -top-1 -right-1.5 h-2.5 w-2.5 text-emerald-300 transition-transform duration-300 group-hover:rotate-12 group-hover:text-amber-300" />
+          </span>
+
+          {/* Smoothly Expanding "Ask Jose" Label */}
+          <span className="max-w-0 overflow-hidden whitespace-nowrap text-xs font-bold tracking-wide text-emerald-50 opacity-0 transition-all duration-300 ease-out group-hover:ml-2.5 group-hover:max-w-[88px] group-hover:pr-1 group-hover:opacity-100">
+            Ask Jose
           </span>
         </button>
       )}

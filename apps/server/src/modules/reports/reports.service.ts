@@ -209,6 +209,8 @@ export function getHouseholdIndicatorSqlPredicate(indicatorId: ReportIndicatorId
     // 1. DEMOGRAPHICS & CIVIL REGISTRY
     case 'senior_citizen':
       return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 60)`;
+    case 'adult_18_plus':
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 18)`;
     case 'children_under_5':
       return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age < 5)`;
     case 'youth_school_age':
@@ -324,6 +326,8 @@ export function getMemberIndicatorSqlPredicate(indicatorId: ReportIndicatorId): 
     // 1. DEMOGRAPHICS & CIVIL REGISTRY (Direct Member Predicates)
     case 'senior_citizen':
       return `COALESCE(mdc.a05_age, 0) >= 60`;
+    case 'adult_18_plus':
+      return `COALESCE(mdc.a05_age, 0) >= 18`;
     case 'children_under_5':
       return `COALESCE(mdc.a05_age, 99) < 5`;
     case 'youth_school_age':
@@ -552,6 +556,7 @@ export function buildSampleReportData(
                 : 3 + ((mIdx * 3 + bIdx) % 12);
 
         const isSenior = age >= 60;
+        const isAdult18Plus = age >= 18;
         const isUnder5 = age < 5;
         const isYouth = age >= 6 && age <= 24;
         const isPwd = (mIdx === 0 && globalIdx % 5 === 0) || (mIdx === 2 && globalIdx % 11 === 0);
@@ -577,6 +582,10 @@ export function buildSampleReportData(
         if (isUnder5) {
           hhIndicators.add('children_under_5');
           memIndicators.add('children_under_5');
+        }
+        if (isAdult18Plus) {
+          hhIndicators.add('adult_18_plus');
+          memIndicators.add('adult_18_plus');
         }
         if (isYouth) {
           hhIndicators.add('youth_school_age');

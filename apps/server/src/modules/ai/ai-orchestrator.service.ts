@@ -75,6 +75,10 @@ const INDICATOR_KEYWORDS: ReadonlyArray<{
     vulnerabilityId: 'senior_citizen',
   },
   {
+    id: 'adult_18_plus',
+    patterns: [/\b(adults?|aged?\s*18|18\s+and\s+(up|above|older)|18\+|voting[- ]?age)\b/i],
+  },
+  {
     id: 'pwd',
     patterns: [/\b(pwds?|persons?\s+with\s+disabilit(y|ies)|disabled|disability)\b/i],
     vulnerabilityId: 'pwd',
@@ -90,11 +94,15 @@ const INDICATOR_KEYWORDS: ReadonlyArray<{
   },
   {
     id: 'out_of_school_youth',
-    patterns: [/\b(out[- ]?of[- ]?school|osy|not\s+attending\s+school|school\s+dropouts?)\b/i],
+    patterns: [
+      /\b(out[- ]?of[- ]?schoo[l]?|osy|not\s+attending\s+schoo[l]?|schoo[l]?\s+dropouts?|schoo[l]?\s+attendance)\b/i,
+    ],
+    vulnerabilityId: 'out_of_school_youth',
   },
   {
     id: 'non_literate',
     patterns: [/\b(non[- ]?literate|illiterate|literacy\s+gap|cannot\s+read)\b/i],
+    vulnerabilityId: 'non_literate',
   },
   {
     id: 'tvet_graduate_or_attending',
@@ -230,8 +238,8 @@ function parseUserIntent(req: AiChatRequest): DetectedIntent {
       lower,
     );
 
-  const isSpatialOrLandUse =
-    /\b(within\s+\d+\s*m|radius|catchment|meters?\s+of|near\s+|evacuation\s+centers?|landmarks?|health\s+centers?|health\s+stations?|schools?|land\s+use|clup|forestland|mangrove|road\s+networks?|road\s+condition|st_dwithin)\b/i.test(
+  const hasExplicitSpatialCatchmentOrClup =
+    /\b(within\s+\d+\s*m|radius|catchment|meters?\s+of|evacuation\s+centers?|landmarks?|health\s+centers?|health\s+stations?|school\s+buildings?|school\s+facilities|land\s+use|clup|forestland|mangrove|road\s+networks?|road\s+condition|st_dwithin)\b/i.test(
       lower,
     );
 
@@ -271,6 +279,15 @@ function parseUserIntent(req: AiChatRequest): DetectedIntent {
       }
     }
   }
+
+  // Only route to Spatial / Land Use / Road tool when explicit spatial/infrastructure terms are present
+  // and no CBMS socio-economic indicator (like out_of_school_youth) is the sole subject without a catchment/CLUP request
+  const isSpatialOrLandUse =
+    hasExplicitSpatialCatchmentOrClup &&
+    (matchedIndicators.length === 0 ||
+      /\b(within\s+\d+\s*m|radius|catchment|meters?\s+of|land\s+use|clup|road\s+networks?|road\s+condition|st_dwithin)\b/i.test(
+        lower,
+      ));
 
   const matchMode: 'all' | 'any' =
     /\b(\bor\b|either|any\s+of)\b/i.test(lower) && !/\bboth\b/i.test(lower) ? 'any' : 'all';
@@ -980,6 +997,8 @@ export async function processCbmsAiChat(req: AiChatRequest): Promise<AiChatRespo
         'senior_citizen',
         'pwd',
         'solo_parent',
+        'out_of_school_youth',
+        'non_literate',
         'food_insecure',
         'no_electricity',
         'no_internet',

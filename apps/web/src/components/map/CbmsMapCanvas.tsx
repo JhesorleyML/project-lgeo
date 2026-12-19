@@ -73,6 +73,8 @@ interface HouseholdPopupMember {
   isPwd: boolean;
   isSeniorCitizen: boolean;
   isSoloParent: boolean;
+  isOutOfSchoolYouth?: boolean;
+  isNonLiterate?: boolean;
   attendingSchool: boolean;
   occupation: string;
 }
@@ -829,6 +831,12 @@ export const CbmsMapCanvas: React.FC = () => {
           break;
         case "solo_parent":
           clauses.push(["==", ["get", "hasSoloParent"], 1]);
+          break;
+        case "out_of_school_youth":
+          clauses.push(["==", ["get", "hasOutOfSchoolYouth"], 1]);
+          break;
+        case "non_literate":
+          clauses.push(["==", ["get", "hasNonLiterate"], 1]);
           break;
         case "food_insecure":
           clauses.push(["==", ["get", "foodInsecure"], 1]);
@@ -1918,6 +1926,16 @@ export const CbmsMapCanvas: React.FC = () => {
                               {m.isPwd && (
                                 <span className="rounded bg-purple-100 px-1 text-[9px] font-semibold text-purple-800">
                                   PWD
+                                </span>
+                              )}
+                              {m.isOutOfSchoolYouth && (
+                                <span className="rounded bg-rose-100 px-1 text-[9px] font-semibold text-rose-800">
+                                  OSY
+                                </span>
+                              )}
+                              {m.isNonLiterate && (
+                                <span className="rounded bg-orange-100 px-1 text-[9px] font-semibold text-orange-800">
+                                  Non-Lit
                                 </span>
                               )}
                             </div>

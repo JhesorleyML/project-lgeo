@@ -321,5 +321,41 @@ describe('CBMS AI Decision Support Chatbot — Method 5 Hybrid Architecture & Ze
       assert.match(res.reply, /o03_roof/);
       assert.match(res.reply, /Luna/);
     });
+
+    it('routes Out-of-School Youth & Literacy Gap (including "out-of-schoo" typo) to queryMultiDimensionIndicators and emits Web-GIS Map vulnerabilityCriteria actions', async () => {
+      for (const prompt of [
+        'How many out-of-school youth across all 12 barangays?',
+        'How many out-of-schoo youth across all 12 barangays?',
+        'How many households have out-of-school youth or non-literate members across all 12 barangays?',
+      ]) {
+        const req = AiChatRequestSchema.parse({
+          message: prompt,
+          surveyYear: 2024,
+        });
+        const res = await processCbmsAiChat(req);
+
+        assert.equal(res.privacyStatus, 'CLEARED_AGGREGATE_ONLY');
+        assert.equal(
+          res.toolTraces[0]?.toolName,
+          'queryMultiDimensionIndicators',
+          `Prompt "${prompt}" must invoke queryMultiDimensionIndicators, not querySpatialFacilityCatchment`,
+        );
+        assert.match(res.reply, /Out-of-School Youth/i);
+        assert.ok(
+          res.mapActions[0]?.vulnerabilityCriteria?.includes('out_of_school_youth'),
+          `Expected mapActions[0].vulnerabilityCriteria to include "out_of_school_youth" for prompt "${prompt}"`,
+        );
+      }
+
+      const combinedReq = AiChatRequestSchema.parse({
+        message: 'How many households have out-of-school youth or non-literate members across all 12 barangays?',
+        surveyYear: 2024,
+      });
+      const combinedRes = await processCbmsAiChat(combinedReq);
+      assert.deepEqual(
+        combinedRes.mapActions[0]?.vulnerabilityCriteria,
+        ['out_of_school_youth', 'non_literate'],
+      );
+    });
   });
 });

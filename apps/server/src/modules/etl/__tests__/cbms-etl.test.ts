@@ -234,7 +234,9 @@ describe('CBMS 312-Column ETL Mapper & Geospatial Guardrails', () => {
     assert.equal(canAccessMemberData('ADMIN'), true);
 
     assert.equal(CBMS_SECTIONS.length, 15);
-    assert.ok(VULNERABILITY_CRITERIA.length >= 10);
+    assert.equal(VULNERABILITY_CRITERIA.length, 14);
+    assert.ok(VULNERABILITY_CRITERIA.some((c) => c.id === 'out_of_school_youth' && c.sectionCode === 'D'));
+    assert.ok(VULNERABILITY_CRITERIA.some((c) => c.id === 'non_literate' && c.sectionCode === 'A'));
     assert.equal(HOUSEHOLD_POVERTY_COLS.length, 6);
   });
 

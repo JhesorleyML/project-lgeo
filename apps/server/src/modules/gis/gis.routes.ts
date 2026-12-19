@@ -437,6 +437,21 @@ gisRouter.get('/tiles/households/:z/:x/:y.pbf', async (req, res) => {
             JOIN member_demographics_other mdo ON mdo.member_id = hm.id
             WHERE hm.household_id = h.id AND mdo.b05_solo_parent = 1
           ) THEN 1 ELSE 0 END AS "hasSoloParent",
+          CASE WHEN EXISTS (
+            SELECT 1 FROM household_members hm
+            JOIN member_demographics_core mdc ON mdc.member_id = hm.id
+            JOIN member_education med ON med.member_id = hm.id
+            WHERE hm.household_id = h.id
+              AND mdc.a05_age BETWEEN 6 AND 24
+              AND med.d01_currently_attending_school = 2
+          ) THEN 1 ELSE 0 END AS "hasOutOfSchoolYouth",
+          CASE WHEN EXISTS (
+            SELECT 1 FROM household_members hm
+            JOIN member_demographics_core mdc ON mdc.member_id = hm.id
+            WHERE hm.household_id = h.id
+              AND mdc.a05_age >= 10
+              AND mdc.a10_simple_literacy = 2
+          ) THEN 1 ELSE 0 END AS "hasNonLiterate",
           CASE WHEN COALESCE(hfs.g04_skipped_meal, 0) = 1 OR COALESCE(hfs.g06_ran_out_of_food, 0) = 1 OR COALESCE(hfs.g07_hungry, 0) = 1 THEN 1 ELSE 0 END AS "foodInsecure",
           CASE WHEN COALESCE(hds.j01_a_typhoon, 0) = 1 OR COALESCE(hds.j01_d_rain_or_flood, 0) = 1 OR COALESCE(hds.j01_e_erosion_landslide, 0) = 1 THEN 1 ELSE 0 END AS "disasterShock",
           CASE WHEN COALESCE(hw.n03_service_level_drinking_water, hw.n02_drinking_water, 1) > 1 THEN 1 ELSE 0 END AS "unimprovedWater",
@@ -497,6 +512,8 @@ gisRouter.get('/tiles/households/:z/:x/:y.pbf', async (req, res) => {
               'isPwd', COALESCE(mdo.b10_pwd = 1, false),
               'isSeniorCitizen', COALESCE(mdc.a05_age >= 60, false),
               'isSoloParent', COALESCE(mdo.b05_solo_parent = 1, false),
+              'isOutOfSchoolYouth', COALESCE(mdc.a05_age BETWEEN 6 AND 24 AND med.d01_currently_attending_school = 2, false),
+              'isNonLiterate', COALESCE(mdc.a05_age >= 10 AND mdc.a10_simple_literacy = 2, false),
               'attendingSchool', COALESCE(med.d01_currently_attending_school = 1, false),
               'occupation', CASE
                 WHEN mec.e18_fisherfolk = 1 THEN 'Fisherfolk'

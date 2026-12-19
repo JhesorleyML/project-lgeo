@@ -307,7 +307,13 @@ export const AnalyticsDashboardPage: React.FC = () => {
         totalFarmer,
       },
     };
-  }, [choroplethRows, reportRows, selectedBarangayCode, selectedMetric, unitMode]);
+  }, [
+    choroplethRows,
+    reportRows,
+    selectedBarangayCode,
+    selectedMetric,
+    unitMode,
+  ]);
 
   // Memoized datasets for the 4 Tabs
   const mpiRadarData = useMemo(
@@ -336,8 +342,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
   );
 
   const vulnerableSectorBars = useMemo(
-    () =>
-      buildVulnerableSectorBars(reportRows, selectedBarangayCode, unitMode),
+    () => buildVulnerableSectorBars(reportRows, selectedBarangayCode, unitMode),
     [reportRows, selectedBarangayCode, unitMode],
   );
 
@@ -533,7 +538,8 @@ export const AnalyticsDashboardPage: React.FC = () => {
             {totals.totalHouseholds.toLocaleString()}
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
-            Pop: {totals.totalPopulation.toLocaleString()} ({selectedBarangayName})
+            Pop: {totals.totalPopulation.toLocaleString()} (
+            {selectedBarangayName})
           </div>
         </div>
 
@@ -575,9 +581,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
           </div>
           <div className="mt-2 flex items-baseline gap-2 text-2xl font-bold text-emerald-400">
             <span>{totals.avgElecRate}%</span>
-            <span className="text-xs font-semibold text-sky-400">
-              / {totals.avgNetRate}% Net
-            </span>
+            <span className="text-sky-400">/ {totals.avgNetRate}% Net</span>
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
             Electricity (Sec O) & Home Internet (Sec K)
@@ -1427,9 +1431,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
                 return (
                   <tr
                     key={r.barangayGeoCode}
-                    onClick={() =>
-                      handleToggleBarangayScope(r.barangayGeoCode)
-                    }
+                    onClick={() => handleToggleBarangayScope(r.barangayGeoCode)}
                     className={`cursor-pointer transition ${
                       isSelected
                         ? "bg-sky-500/15 hover:bg-sky-500/20"

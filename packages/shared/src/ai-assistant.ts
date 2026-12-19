@@ -612,6 +612,8 @@ export const AiMapActionSchema = z.object({
         'senior_citizen',
         'pwd',
         'solo_parent',
+        'out_of_school_youth',
+        'non_literate',
         'food_insecure',
         'no_electricity',
         'no_internet',
@@ -719,6 +721,13 @@ export const CBMS_AI_STARTER_PROMPTS: readonly AiSuggestionPrompt[] = [
     title: 'Senior Citizens, PWDs & Food Insecurity',
     prompt: 'How many households have senior citizens or PWDs and experience food insecurity across all barangays?',
     badge: 'Sections A, B & G',
+  },
+  {
+    id: 'education-osy-literacy',
+    category: 'MULTI_DIMENSION',
+    title: 'Out-of-School Youth & Literacy Gap',
+    prompt: 'How many households have out-of-school youth or non-literate members across all 12 barangays?',
+    badge: 'Sections A & D',
   },
   {
     id: 'wash-housing',

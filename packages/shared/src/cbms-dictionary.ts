@@ -156,6 +156,8 @@ export type VulnerabilityCriterionId =
   | 'senior_citizen'
   | 'pwd'
   | 'solo_parent'
+  | 'out_of_school_youth'
+  | 'non_literate'
   | 'food_insecure'
   | 'no_electricity'
   | 'no_internet'
@@ -213,6 +215,22 @@ export const VULNERABILITY_CRITERIA: readonly VulnerabilityCriterionMeta[] = [
     shortLabel: 'Solo Parent',
     columnRef: 'b05_solo_parent = 1 (Col 34)',
     description: 'Households with a solo parent member under RA 8972 / RA 11861 (Section B).',
+  },
+  {
+    id: 'out_of_school_youth',
+    sectionCode: 'D',
+    label: 'With Out-of-School Youth (Age 6–24)',
+    shortLabel: 'Out-of-School Youth',
+    columnRef: 'a05_age 6..24 AND d01_currently_attending_school = 2 (Col 70)',
+    description: 'Households with school-age child or youth (6–24 years old) not currently attending school (Sections A & D).',
+  },
+  {
+    id: 'non_literate',
+    sectionCode: 'A',
+    label: 'With Non-Literate Member (Age ≥ 10)',
+    shortLabel: 'Literacy Gap',
+    columnRef: 'a05_age >= 10 AND a10_simple_literacy = 2 (Col 27)',
+    description: 'Households with at least one member aged 10+ unable to read and write a simple message (Section A).',
   },
   {
     id: 'food_insecure',
@@ -355,6 +373,7 @@ export const CBMS_REPORT_DIMENSIONS: readonly CbmsReportDimensionMeta[] = [
 export type ReportIndicatorId =
   // Dimension 1: Demographics & Civil Registry (Sections A & B)
   | 'senior_citizen'
+  | 'adult_18_plus'
   | 'children_under_5'
   | 'youth_school_age'
   | 'solo_parent'
@@ -430,6 +449,17 @@ export const CBMS_REPORT_INDICATORS: readonly CbmsReportIndicatorMeta[] = [
     shortLabel: 'Senior Citizen (60+)',
     columnRef: 'a05_age >= 60 (Col 21)',
     description: 'Members aged 60 years or older (or households with at least one senior citizen).',
+  },
+  {
+    id: 'adult_18_plus',
+    dimensionId: 'DEMOGRAPHICS',
+    sectionCode: 'A',
+    level: 'MEMBER',
+    requiredTables: ['member_demographics_core'],
+    label: 'Adult / Voting-Age Member (Age ≥ 18)',
+    shortLabel: 'Adult (Age 18+)',
+    columnRef: 'a05_age >= 18 (Col 21)',
+    description: 'Members aged 18 years or older (legal adult, voting-age, and core workforce cohort).',
   },
   {
     id: 'children_under_5',
