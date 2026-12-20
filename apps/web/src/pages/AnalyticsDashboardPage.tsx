@@ -15,6 +15,7 @@ import {
   Layers,
   MapPin,
   Radar as RadarIcon,
+  Scale,
   Users,
   Zap,
 } from "lucide-react";
@@ -39,6 +40,8 @@ import {
 } from "recharts";
 import {
   HEADLINE_CHOROPLETH_METRICS,
+  computeSexRatio,
+  createSddCount,
   type HeadlineChoroplethMetricId,
   type ReportPreviewResponse,
   type VulnerabilityCriterionId,
@@ -48,20 +51,26 @@ import {
   KpiCarouselZone,
   type DashboardKpiCardItem,
 } from "../components/dashboard/KpiCarouselZone";
+import { SddInlineSplit } from "../components/dashboard/SddInlineSplit";
 import {
   aggregateGisInfrastructureData,
   build10AxisMpiRadarData,
+  buildAgeSexPyramidData,
+  buildBarangaySddIndicatorBars,
   buildEducationChartData,
   buildExecutiveKpiSummary,
   buildFourPsGapChartData,
   buildGraduatedPovertyCurveData,
   buildLivelihoodChartData,
+  buildSectoralSddParityData,
   buildVulnerableSectorBars,
   getMetricValueFromChoroplethRow,
   isCoverageMetric,
   parseChoroplethFeatures,
+  type DashboardSddMode,
   type DashboardTabId,
   type DashboardUnitMode,
+  type SddMemberIndicatorKey,
 } from "../utils/dashboardAnalytics";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
@@ -74,28 +83,53 @@ const DASHBOARD_TABS: ReadonlyArray<{
 }> = [
   {
     id: "poverty_mpi",
-    label: "1. Poverty & Multidimensional MPI",
-    subtitle: "Choropleth Rank, 10-Axis MPI Footprint & +5%..+25% Buffer",
+    label: "1. Poverty & MPI",
+    subtitle: "Choropleth Rank, 10-Axis MPI & +5%..+25% Buffer",
     icon: RadarIcon,
   },
   {
+    id: "gender_sdd",
+    label: "2. Gender & SDD Profile",
+    subtitle: "RA 9710: Age-Sex Pyramid & Sectoral Gender Parity",
+    icon: Scale,
+  },
+  {
     id: "education_livelihood",
-    label: "2. Education (OSY) & Livelihood",
-    subtitle: "Sections A, C, D & E: OSY, Literacy, TVET, Fisherfolk & Labor",
+    label: "3. Education & Livelihood",
+    subtitle: "Sections A, C, D & E: OSY, Literacy, TVET & Labor (M/F)",
     icon: GraduationCap,
   },
   {
     id: "social_protection_wash",
-    label: "3. 4Ps Gap, Welfare & WASH",
-    subtitle: "Sections B, G, J, M, N & O: 4Ps Gap, Seniors, PWD & Utilities",
+    label: "4. 4Ps Gap, Welfare & WASH",
+    subtitle: "Sections B, G, J, M, N & O: 4Ps, Vulnerable SDD & WASH",
     icon: HeartHandshake,
   },
   {
     id: "gis_infrastructure",
-    label: "4. Physical GIS & CLUP Infrastructure",
-    subtitle: "26 CLUP Land Use Zones, 239 Roads & 124 Critical Facilities",
+    label: "5. Physical GIS & CLUP",
+    subtitle: "26 CLUP Zones, 239 Roads & 124 Critical Facilities",
     icon: Layers,
   },
+];
+
+const EDU_SDD_OPTIONS: ReadonlyArray<{
+  key: SddMemberIndicatorKey;
+  label: string;
+}> = [
+  { key: "outOfSchoolYouth", label: "OSY (6–24)" },
+  { key: "nonLiterate", label: "Literacy Gap (10+)" },
+  { key: "tvet", label: "TVET / TESDA" },
+];
+
+const LIV_SDD_OPTIONS: ReadonlyArray<{
+  key: SddMemberIndicatorKey;
+  label: string;
+}> = [
+  { key: "fisherfolk", label: "Fisherfolk" },
+  { key: "farmer", label: "Farmers" },
+  { key: "unemployed", label: "Unemployed" },
+  { key: "underemployed", label: "Underemployed" },
 ];
 
 export const AnalyticsDashboardPage: React.FC = () => {
@@ -118,6 +152,17 @@ export const AnalyticsDashboardPage: React.FC = () => {
   const [selectedBarangayCode, setSelectedBarangayCode] =
     useState<string>("ALL");
   const [unitMode, setUnitMode] = useState<DashboardUnitMode>("rate");
+  const [sddMode, setSddMode] = useState<DashboardSddMode>("sdd_split");
+  const [eduSddIndicator, setEduSddIndicator] =
+    useState<SddMemberIndicatorKey>("outOfSchoolYouth");
+  const [livSddIndicator, setLivSddIndicator] =
+    useState<SddMemberIndicatorKey>("fisherfolk");
+  const [tab4RightMode, setTab4RightMode] = useState<"member_sdd" | "hh_wash">(
+    "member_sdd",
+  );
+  const [matrixViewMode, setMatrixViewMode] = useState<
+    "headline" | "sdd_sectoral"
+  >("headline");
   const [tab1RightMode, setTab1RightMode] = useState<"radar" | "buffer">(
     "radar",
   );
@@ -269,7 +314,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
     unitMode,
   ]);
 
-  // Memoized datasets for the 4 Tabs
+  // Memoized datasets for the 5 Tabs
   const mpiRadarData = useMemo(
     () => build10AxisMpiRadarData(reportRows, selectedBarangayCode),
     [reportRows, selectedBarangayCode],
@@ -280,14 +325,39 @@ export const AnalyticsDashboardPage: React.FC = () => {
     [choroplethRows, selectedBarangayCode],
   );
 
+  const ageSexPyramidData = useMemo(
+    () => buildAgeSexPyramidData(reportRows, selectedBarangayCode, unitMode),
+    [reportRows, selectedBarangayCode, unitMode],
+  );
+
+  const sectoralSddParityData = useMemo(
+    () => buildSectoralSddParityData(reportRows, selectedBarangayCode, unitMode),
+    [reportRows, selectedBarangayCode, unitMode],
+  );
+
+  const hasUnspecifiedSectoral = useMemo(
+    () => sectoralSddParityData.some((d) => d.unspecifiedCount > 0),
+    [sectoralSddParityData],
+  );
+
   const educationChartData = useMemo(
     () => buildEducationChartData(reportRows, unitMode),
     [reportRows, unitMode],
   );
 
+  const eduSddBars = useMemo(
+    () => buildBarangaySddIndicatorBars(reportRows, eduSddIndicator, unitMode),
+    [reportRows, eduSddIndicator, unitMode],
+  );
+
   const livelihoodChartData = useMemo(
     () => buildLivelihoodChartData(reportRows, unitMode),
     [reportRows, unitMode],
+  );
+
+  const livSddBars = useMemo(
+    () => buildBarangaySddIndicatorBars(reportRows, livSddIndicator, unitMode),
+    [reportRows, livSddIndicator, unitMode],
   );
 
   const fourPsGapChartData = useMemo(
@@ -298,6 +368,28 @@ export const AnalyticsDashboardPage: React.FC = () => {
   const vulnerableSectorBars = useMemo(
     () => buildVulnerableSectorBars(reportRows, selectedBarangayCode, unitMode),
     [reportRows, selectedBarangayCode, unitMode],
+  );
+
+  const memberVulnerableSddBars = useMemo(
+    () => vulnerableSectorBars.filter((b) => b.level === "MEMBER"),
+    [vulnerableSectorBars],
+  );
+
+  const householdWashBars = useMemo(
+    () => vulnerableSectorBars.filter((b) => b.level === "HOUSEHOLD"),
+    [vulnerableSectorBars],
+  );
+
+  const reportRowByCode = useMemo(
+    () => new Map(reportRows.map((r) => [r.barangayGeoCode, r])),
+    [reportRows],
+  );
+
+  const hasAnyUnspecifiedInMatrix = useMemo(
+    () =>
+      totals.totalUnspecifiedSex > 0 ||
+      reportRows.some((r) => (r.totalUnspecifiedSex ?? 0) > 0),
+    [totals.totalUnspecifiedSex, reportRows],
   );
 
   const gisInfraData = useMemo(
@@ -315,6 +407,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
     selectedMetric;
   const isCoverage = isCoverageMetric(selectedMetric);
   const unitSuffix = unitMode === "rate" ? "%" : " HH";
+  const memberUnitSuffix = unitMode === "rate" ? "%" : " Members";
 
   const tooltipStyle = useMemo(
     () => ({
@@ -356,7 +449,38 @@ export const AnalyticsDashboardPage: React.FC = () => {
         iconClassName: "text-sky-400",
         value: totals.totalHouseholds.toLocaleString(),
         valueClassName: "text-white",
-        subtitle: `Pop: ${totals.totalPopulation.toLocaleString()} (${selectedBarangayName})`,
+        subtitle: (
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <span>Pop: {totals.totalPopulation.toLocaleString()}</span>
+            {totals.populationSdd.total > 0 && (
+              <SddInlineSplit sdd={totals.populationSdd} compact />
+            )}
+          </div>
+        ),
+      },
+      {
+        id: "population_sdd",
+        title: "Population Sex Distribution",
+        icon: Scale,
+        iconClassName: "text-pink-400",
+        value: (
+          <div className="flex flex-wrap items-baseline gap-x-1.5">
+            <span className="text-sky-400">{totals.malePct}% M</span>
+            <span className="text-sm font-normal text-slate-500">/</span>
+            <span className="text-pink-400">{totals.femalePct}% F</span>
+          </div>
+        ),
+        valueClassName: "text-white",
+        subtitle: (
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <SddInlineSplit sdd={totals.populationSdd} compact />
+            <span>
+              · Ratio {totals.sexRatio !== null ? `${totals.sexRatio}:100` : "N/A"}
+            </span>
+          </div>
+        ),
+        onClick: () => setActiveTab("gender_sdd"),
+        actionTitle: "Open Gender & SDD Profile tab",
       },
       {
         id: "total_families",
@@ -390,14 +514,28 @@ export const AnalyticsDashboardPage: React.FC = () => {
         iconClassName: "text-amber-400",
         value: (
           <>
-            {totals.totalOsyHh.toLocaleString()} HH{" "}
+            {(totals.osySdd.total > 0
+              ? totals.osySdd.total
+              : totals.totalOsyHh
+            ).toLocaleString()}{" "}
             <span className="text-sm font-normal text-slate-400">
-              ({totals.osyRate}%)
+              {totals.osySdd.total > 0
+                ? `(${totals.totalOsyHh.toLocaleString()} HH)`
+                : `HH (${totals.osyRate}%)`}
             </span>
           </>
         ),
         valueClassName: "text-amber-400",
-        subtitle: `Age 6–24 (Sec D) · Non-Literate: ${totals.totalNonLiterateHh.toLocaleString()} HH (${totals.nonLiterateRate}%)`,
+        subtitle:
+          totals.osySdd.total > 0 ? (
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span>OSY:</span>
+              <SddInlineSplit sdd={totals.osySdd} compact />
+              <span>· Non-Lit: {totals.nonLiterateSdd.total.toLocaleString()}</span>
+            </div>
+          ) : (
+            `Age 6–24 (Sec D) · Non-Literate: ${totals.totalNonLiterateHh.toLocaleString()} HH (${totals.nonLiterateRate}%)`
+          ),
       },
       {
         id: "primary_livelihood",
@@ -422,7 +560,17 @@ export const AnalyticsDashboardPage: React.FC = () => {
           </div>
         ),
         valueClassName: "text-white",
-        subtitle: `Fisherfolk (${totals.fisherfolkRate}% HH) · Farmers (${totals.farmerRate}% HH) · Sec E`,
+        subtitle:
+          totals.fisherfolkSdd.total > 0 || totals.farmerSdd.total > 0 ? (
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span>Fish:</span>
+              <SddInlineSplit sdd={totals.fisherfolkSdd} compact />
+              <span>· Farm:</span>
+              <SddInlineSplit sdd={totals.farmerSdd} compact />
+            </div>
+          ) : (
+            `Fisherfolk (${totals.fisherfolkRate}% HH) · Farmers (${totals.farmerRate}% HH) · Sec E`
+          ),
       },
       {
         id: "power_digital_access",
@@ -439,7 +587,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
         subtitle: "Electricity (Sec O) & Home Internet (Sec K)",
       },
     ],
-    [totals, selectedBarangayName],
+    [totals],
   );
 
   return (
@@ -472,14 +620,17 @@ export const AnalyticsDashboardPage: React.FC = () => {
               <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-indigo-300">
                 Scope: {selectedBarangayName}
               </span>
+              <span className="rounded bg-pink-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-pink-300">
+                RA 9710 SDD Compliant
+              </span>
             </div>
             <h1 className="mt-1.5 text-xl font-bold text-white">
               San Jose Municipal CBMS Decision Support & Spatial Analytics
             </h1>
             <p className="mt-0.5 max-w-2xl text-xs text-slate-400">
-              Cross-filtered multi-sectoral analytics covering Poverty, 10-Axis
-              MPI, Education & OSY, Employment & Livelihood, 4Ps Social
-              Protection, and CLUP GIS Infrastructure.
+              Cross-filtered multi-sectoral analytics with Sex-Disaggregated
+              Data (SDD) across Demographics, Education & OSY, Employment &
+              Livelihood, Poverty/MPI, 4Ps Social Protection, and CLUP GIS.
             </p>
           </div>
 
@@ -547,6 +698,34 @@ export const AnalyticsDashboardPage: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">SDD Display:</span>
+              <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSddMode("sdd_split")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                    sddMode === "sdd_split"
+                      ? "bg-pink-600 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Sex-Disaggregated (M / F)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSddMode("combined")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                    sddMode === "combined"
+                      ? "bg-sky-600 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Combined
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
               <span className="text-slate-400">Metric Unit:</span>
               <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
                 <button
@@ -569,12 +748,25 @@ export const AnalyticsDashboardPage: React.FC = () => {
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  # Household Count
+                  # Count
                 </button>
               </div>
             </div>
           </div>
         </div>
+        {totals.totalUnspecifiedSex > 0 && (
+          <div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>
+              SDD Reconciliation Notice:{" "}
+              <strong>{totals.totalUnspecifiedSex.toLocaleString()}</strong>{" "}
+              enumerated member record(s) have missing/unmapped{" "}
+              <code className="font-mono">a03_sex</code> and are tracked as{" "}
+              <strong>Unspecified</strong> so Male + Female + Unspecified =
+              Total Population.
+            </span>
+          </div>
+        )}
       </div>
 
       {/* 2. PERSISTENT TOP-LINE KPI ZONE (Horizontally Scrollable — Extensible for Additional KPI Cards) */}
@@ -582,11 +774,11 @@ export const AnalyticsDashboardPage: React.FC = () => {
 
       {/* 3. TABBED ANALYTICAL CONTAINER (Hybrid Progressive Disclosure: Strictly 2 Charts Per Active Tab) */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
-        {/* 4 Thematic Domain Tabs */}
+        {/* 5 Thematic Domain Tabs */}
         <div
           role="tablist"
           aria-label="CBMS Analytical Domain Tabs"
-          className="mb-5 grid gap-2 border-b border-slate-800 pb-4 sm:grid-cols-2 lg:grid-cols-4"
+          className="mb-5 grid gap-2 border-b border-slate-800 pb-4 sm:grid-cols-2 lg:grid-cols-5"
         >
           {DASHBOARD_TABS.map((tab) => {
             const Icon = tab.icon;
@@ -865,37 +1057,40 @@ export const AnalyticsDashboardPage: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 2: EDUCATION (OSY) & LIVELIHOOD (Sections A, C, D & E — 2 Paired Charts) */}
-        {activeTab === "education_livelihood" && (
+        {/* TAB 2: GENDER & SDD PROFILE (RA 9710 / PCW — Age-Sex Pyramid + Sectoral Gender Parity) */}
+        {activeTab === "gender_sdd" && (
           <div className="grid gap-5 lg:grid-cols-2">
-            {/* Tab 2 Left Chart: Education, Out-of-School Youth (OSY), Basic Literacy Gap & TVET (Sections A & D) */}
+            {/* Tab 2 Left Chart: Age-Sex Population Pyramid */}
             <div className="flex flex-col rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-xs font-bold text-white">
-                    Education, Out-of-School Youth (OSY), Literacy & TVET
-                    (Sections A & D)
+                    Age-Sex Population Pyramid ({selectedBarangayName})
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Compares OSY (Age 6–24 not attending school), Basic
-                    Illiteracy (10+), and TVET Graduates/Trainees
+                    Section A (<code className="font-mono">a03_sex × a05_age</code>) ·
+                    Male (left) vs. Female (right) · Sex Ratio:{" "}
+                    <span className="font-mono text-sky-300">
+                      {totals.sexRatio !== null ? `${totals.sexRatio}:100` : "N/A"}
+                    </span>
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setActivePage("reports")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/20"
+                  className="inline-flex items-center gap-1 rounded-lg border border-pink-500/40 bg-pink-500/10 px-2.5 py-1 text-[10px] font-semibold text-pink-300 hover:bg-pink-500/20"
                 >
-                  <GraduationCap className="h-3.5 w-3.5" />
-                  <span>Export OSY Roster</span>
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>Export SDD Summary</span>
                 </button>
               </div>
 
               <div className="h-80 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
-                    data={educationChartData}
+                    data={ageSexPyramidData}
                     layout="vertical"
+                    stackOffset="sign"
                     margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
                   >
                     <CartesianGrid
@@ -906,76 +1101,90 @@ export const AnalyticsDashboardPage: React.FC = () => {
                     <XAxis
                       type="number"
                       tick={{ fill: axisTickColor, fontSize: 10 }}
-                      unit={unitMode === "rate" ? "%" : ""}
+                      tickFormatter={(v: number) =>
+                        `${Math.abs(v).toLocaleString()}${unitMode === "rate" ? "%" : ""}`
+                      }
                     />
                     <YAxis
                       type="category"
-                      dataKey="barangayName"
-                      width={96}
-                      tick={{ fill: axisTickColor, fontSize: 11 }}
+                      dataKey="label"
+                      width={132}
+                      tick={{ fill: axisTickColor, fontSize: 10 }}
                     />
                     <Tooltip
                       contentStyle={tooltipStyle}
-                      formatter={(value: number, name: string) => [
-                        `${value.toLocaleString()}${unitSuffix}`,
-                        name,
-                      ]}
+                      formatter={(
+                        value: number,
+                        name: string,
+                        item: {
+                          payload?: {
+                            maleCount: number;
+                            femaleCount: number;
+                            unspecifiedCount: number;
+                            sexRatio: number | null;
+                          };
+                        },
+                      ) => {
+                        const absVal = Math.abs(value);
+                        const p = item?.payload;
+                        if (name === "Male") {
+                          return [
+                            `${absVal.toLocaleString()}${unitMode === "rate" ? "%" : ""} (${(p?.maleCount ?? 0).toLocaleString()} M)`,
+                            "Male",
+                          ];
+                        }
+                        const extra =
+                          p && p.unspecifiedCount > 0
+                            ? ` · ${p.unspecifiedCount.toLocaleString()} Unspec.`
+                            : "";
+                        return [
+                          `${absVal.toLocaleString()}${unitMode === "rate" ? "%" : ""} (${(p?.femaleCount ?? 0).toLocaleString()} F · Ratio ${p?.sexRatio ?? "N/A"}:100${extra})`,
+                          "Female",
+                        ];
+                      }}
                     />
                     <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <ReferenceLine x={0} stroke="#94a3b8" strokeWidth={1.5} />
                     <Bar
-                      dataKey="osyValue"
-                      name="Out-of-School Youth (OSY 6–24)"
-                      fill="#f59e0b"
-                      radius={[0, 3, 3, 0]}
-                      cursor="pointer"
-                      onClick={(d: { barangayGeoCode?: string }) =>
-                        d?.barangayGeoCode &&
-                        handleToggleBarangayScope(d.barangayGeoCode)
-                      }
-                    />
-                    <Bar
-                      dataKey="nonLiterateValue"
-                      name="Basic Literacy Gap (Age 10+)"
-                      fill="#f43f5e"
-                      radius={[0, 3, 3, 0]}
-                    />
-                    <Bar
-                      dataKey="tvetValue"
-                      name="TVET / TESDA Graduates"
+                      dataKey="maleNegative"
+                      name="Male"
+                      stackId="pyramid"
                       fill="#38bdf8"
-                      radius={[0, 3, 3, 0]}
+                      radius={[4, 0, 0, 4]}
+                    />
+                    <Bar
+                      dataKey="femaleValue"
+                      name="Female"
+                      stackId="pyramid"
+                      fill="#ec4899"
+                      radius={[0, 4, 4, 0]}
                     />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
             </div>
 
-            {/* Tab 2 Right Chart: Employment, Primary Livelihood (Fisherfolk vs. Farmers) & Labor Force (Sections C & E) */}
+            {/* Tab 2 Right Chart: Sectoral Sex-Disaggregated Distribution & Gender Parity (GPI) */}
             <div className="flex flex-col rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-xs font-bold text-white">
-                    Employment, Livelihood & Labor Force (Sections C & E)
+                    Sectoral Sex-Disaggregated Parity Matrix ({selectedBarangayName})
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Fisherfolk (E18) vs. Farmers (E17) alongside Unemployed,
-                    Underemployed & OFW Households
+                    Member-level CBMS indicators (Sections A–E) ·{" "}
+                    {unitMode === "rate"
+                      ? "100% Male/Female Share"
+                      : "Stacked Male/Female Member Counts"}{" "}
+                    · Tooltip includes GPI (F/M)
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setActivePage("reports")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/20"
-                >
-                  <Briefcase className="h-3.5 w-3.5" />
-                  <span>Export Livelihood Roster</span>
-                </button>
               </div>
 
               <div className="h-80 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
-                    data={livelihoodChartData}
+                    data={sectoralSddParityData}
                     layout="vertical"
                     margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
                   >
@@ -986,52 +1195,82 @@ export const AnalyticsDashboardPage: React.FC = () => {
                     />
                     <XAxis
                       type="number"
+                      domain={unitMode === "rate" ? [0, 100] : [0, "auto"]}
                       tick={{ fill: axisTickColor, fontSize: 10 }}
                       unit={unitMode === "rate" ? "%" : ""}
                     />
                     <YAxis
                       type="category"
-                      dataKey="barangayName"
-                      width={96}
-                      tick={{ fill: axisTickColor, fontSize: 11 }}
+                      dataKey="label"
+                      width={132}
+                      tick={{ fill: axisTickColor, fontSize: 10 }}
                     />
                     <Tooltip
                       contentStyle={tooltipStyle}
-                      formatter={(value: number, name: string) => [
-                        `${value.toLocaleString()}${unitSuffix}`,
-                        name,
-                      ]}
+                      formatter={(
+                        value: number,
+                        name: string,
+                        item: {
+                          payload?: {
+                            maleCount: number;
+                            femaleCount: number;
+                            unspecifiedCount: number;
+                            maleSharePct: number;
+                            femaleSharePct: number;
+                            gpi: number | null;
+                            sexRatio: number | null;
+                          };
+                        },
+                      ) => {
+                        const p = item?.payload;
+                        if (name === "Male") {
+                          return [
+                            `${(p?.maleCount ?? 0).toLocaleString()} (${p?.maleSharePct ?? value}%)`,
+                            "Male",
+                          ];
+                        }
+                        if (name === "Female") {
+                          return [
+                            `${(p?.femaleCount ?? 0).toLocaleString()} (${p?.femaleSharePct ?? value}%) · GPI ${p?.gpi ?? "N/A"} · Ratio ${p?.sexRatio ?? "N/A"}:100`,
+                            "Female",
+                          ];
+                        }
+                        return [
+                          `${(p?.unspecifiedCount ?? 0).toLocaleString()} (${value}${unitMode === "rate" ? "%" : ""})`,
+                          "Unspecified Sex",
+                        ];
+                      }}
                     />
                     <Legend wrapperStyle={{ fontSize: 11 }} />
+                    {unitMode === "rate" && (
+                      <ReferenceLine
+                        x={50}
+                        stroke="#94a3b8"
+                        strokeDasharray="4 4"
+                      />
+                    )}
                     <Bar
-                      dataKey="fisherfolkValue"
-                      name="Fisherfolk (Sec E18)"
-                      fill="#06b6d4"
-                      radius={[0, 3, 3, 0]}
-                      cursor="pointer"
-                      onClick={(d: { barangayGeoCode?: string }) =>
-                        d?.barangayGeoCode &&
-                        handleToggleBarangayScope(d.barangayGeoCode)
-                      }
+                      dataKey="maleValue"
+                      name="Male"
+                      stackId="sdd_parity"
+                      fill="#38bdf8"
                     />
                     <Bar
-                      dataKey="farmerValue"
-                      name="Farmers (Sec E17)"
-                      fill="#10b981"
-                      radius={[0, 3, 3, 0]}
+                      dataKey="femaleValue"
+                      name="Female"
+                      stackId="sdd_parity"
+                      fill="#ec4899"
+                      radius={hasUnspecifiedSectoral ? [0, 0, 0, 0] : [0, 4, 4, 0]}
                     />
-                    <Bar
-                      dataKey="unemployedValue"
-                      name="Unemployed"
-                      fill="#f43f5e"
-                      radius={[0, 3, 3, 0]}
-                    />
-                    <Bar
-                      dataKey="underemployedValue"
-                      name="Underemployed"
-                      fill="#a855f7"
-                      radius={[0, 3, 3, 0]}
-                    />
+                    {hasUnspecifiedSectoral && (
+                      <Bar
+                        dataKey="unspecifiedValue"
+                        name="Unspecified"
+                        stackId="sdd_parity"
+                        fill="#94a3b8"
+                        radius={[0, 4, 4, 0]}
+                      />
+                    )}
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -1039,10 +1278,427 @@ export const AnalyticsDashboardPage: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 3: SOCIAL PROTECTION (4Ps GAP), VULNERABLE SECTORS & WASH (2 Paired Charts) */}
+        {/* TAB 3: EDUCATION (OSY) & LIVELIHOOD (Sections A, C, D & E — 2 Paired Charts with SDD M/F Split) */}
+        {activeTab === "education_livelihood" && (
+          <div className="grid gap-5 lg:grid-cols-2">
+            {/* Tab 3 Left Chart: Education, Out-of-School Youth (OSY), Basic Literacy Gap & TVET (Sections A & D) */}
+            <div className="flex flex-col rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-xs font-bold text-white">
+                    {sddMode === "sdd_split"
+                      ? `Education SDD Split (Male vs. Female): ${EDU_SDD_OPTIONS.find((o) => o.key === eduSddIndicator)?.label ?? "OSY"}`
+                      : "Education, Out-of-School Youth (OSY), Literacy & TVET (Sections A & D)"}
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    {sddMode === "sdd_split"
+                      ? "Member-level Male vs. Female breakdown per Barangay (Sections A & D · a03_sex)"
+                      : "Compares OSY (Age 6–24 not attending school), Basic Illiteracy (10+), and TVET Graduates/Trainees"}
+                  </p>
+                </div>
+                {sddMode === "sdd_split" ? (
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-[10px]">
+                    {EDU_SDD_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => setEduSddIndicator(opt.key)}
+                        className={`rounded-md px-2 py-1 font-semibold transition ${
+                          eduSddIndicator === opt.key
+                            ? "bg-pink-600 text-white"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setActivePage("reports")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/20"
+                  >
+                    <GraduationCap className="h-3.5 w-3.5" />
+                    <span>Export OSY Roster</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="h-80 w-full">
+                {sddMode === "sdd_split" ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={eduSddBars}
+                      layout="vertical"
+                      margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke={gridStrokeColor}
+                        horizontal={false}
+                      />
+                      <XAxis
+                        type="number"
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                        unit={unitMode === "rate" ? "%" : ""}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="barangayName"
+                        width={96}
+                        tick={{ fill: axisTickColor, fontSize: 11 }}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(
+                          value: number,
+                          name: string,
+                          item: {
+                            payload?: {
+                              maleCount: number;
+                              femaleCount: number;
+                              maleSharePct: number;
+                              femaleSharePct: number;
+                              gpi: number | null;
+                            };
+                          },
+                        ) => {
+                          const p = item?.payload;
+                          if (name === "Male") {
+                            return [
+                              `${value.toLocaleString()}${memberUnitSuffix} (${(p?.maleCount ?? 0).toLocaleString()} M · ${p?.maleSharePct ?? 0}% share)`,
+                              "Male",
+                            ];
+                          }
+                          return [
+                            `${value.toLocaleString()}${memberUnitSuffix} (${(p?.femaleCount ?? 0).toLocaleString()} F · ${p?.femaleSharePct ?? 0}% share · GPI ${p?.gpi ?? "N/A"})`,
+                            "Female",
+                          ];
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar
+                        dataKey="maleValue"
+                        name="Male"
+                        stackId="edu_sdd"
+                        fill="#38bdf8"
+                        cursor="pointer"
+                        onClick={(d: { barangayGeoCode?: string }) =>
+                          d?.barangayGeoCode &&
+                          handleToggleBarangayScope(d.barangayGeoCode)
+                        }
+                      />
+                      <Bar
+                        dataKey="femaleValue"
+                        name="Female"
+                        stackId="edu_sdd"
+                        fill="#ec4899"
+                        radius={[0, 4, 4, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={educationChartData}
+                      layout="vertical"
+                      margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke={gridStrokeColor}
+                        horizontal={false}
+                      />
+                      <XAxis
+                        type="number"
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                        unit={unitMode === "rate" ? "%" : ""}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="barangayName"
+                        width={96}
+                        tick={{ fill: axisTickColor, fontSize: 11 }}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(
+                          value: number,
+                          name: string,
+                          item: {
+                            dataKey?: string | number;
+                            payload?: {
+                              osySdd?: { male: number; female: number };
+                              nonLiterateSdd?: { male: number; female: number };
+                              tvetSdd?: { male: number; female: number };
+                            };
+                          },
+                        ) => {
+                          const p = item?.payload;
+                          const sdd =
+                            item?.dataKey === "osyValue"
+                              ? p?.osySdd
+                              : item?.dataKey === "nonLiterateValue"
+                                ? p?.nonLiterateSdd
+                                : p?.tvetSdd;
+                          const splitStr = sdd
+                            ? ` [${sdd.male}M / ${sdd.female}F]`
+                            : "";
+                          return [
+                            `${value.toLocaleString()}${unitSuffix}${splitStr}`,
+                            name,
+                          ];
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar
+                        dataKey="osyValue"
+                        name="Out-of-School Youth (OSY 6–24)"
+                        fill="#f59e0b"
+                        radius={[0, 3, 3, 0]}
+                        cursor="pointer"
+                        onClick={(d: { barangayGeoCode?: string }) =>
+                          d?.barangayGeoCode &&
+                          handleToggleBarangayScope(d.barangayGeoCode)
+                        }
+                      />
+                      <Bar
+                        dataKey="nonLiterateValue"
+                        name="Basic Literacy Gap (Age 10+)"
+                        fill="#f43f5e"
+                        radius={[0, 3, 3, 0]}
+                      />
+                      <Bar
+                        dataKey="tvetValue"
+                        name="TVET / TESDA Graduates"
+                        fill="#38bdf8"
+                        radius={[0, 3, 3, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
+              </div>
+            </div>
+
+            {/* Tab 3 Right Chart: Employment, Primary Livelihood (Fisherfolk vs. Farmers) & Labor Force (Sections C & E) */}
+            <div className="flex flex-col rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-xs font-bold text-white">
+                    {sddMode === "sdd_split"
+                      ? `Livelihood & Labor SDD Split (M vs. F): ${LIV_SDD_OPTIONS.find((o) => o.key === livSddIndicator)?.label ?? "Fisherfolk"}`
+                      : "Employment, Livelihood & Labor Force (Sections C & E)"}
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    {sddMode === "sdd_split"
+                      ? "Member-level Male vs. Female labor & livelihood counts per Barangay (Section E · a03_sex)"
+                      : "Fisherfolk (E18) vs. Farmers (E17) alongside Unemployed & Underemployed Members"}
+                  </p>
+                </div>
+                {sddMode === "sdd_split" ? (
+                  <div className="inline-flex flex-wrap rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-[10px]">
+                    {LIV_SDD_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => setLivSddIndicator(opt.key)}
+                        className={`rounded-md px-2 py-1 font-semibold transition ${
+                          livSddIndicator === opt.key
+                            ? "bg-pink-600 text-white"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setActivePage("reports")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/20"
+                  >
+                    <Briefcase className="h-3.5 w-3.5" />
+                    <span>Export Livelihood Roster</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="h-80 w-full">
+                {sddMode === "sdd_split" ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={livSddBars}
+                      layout="vertical"
+                      margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke={gridStrokeColor}
+                        horizontal={false}
+                      />
+                      <XAxis
+                        type="number"
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                        unit={unitMode === "rate" ? "%" : ""}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="barangayName"
+                        width={96}
+                        tick={{ fill: axisTickColor, fontSize: 11 }}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(
+                          value: number,
+                          name: string,
+                          item: {
+                            payload?: {
+                              maleCount: number;
+                              femaleCount: number;
+                              maleSharePct: number;
+                              femaleSharePct: number;
+                              gpi: number | null;
+                            };
+                          },
+                        ) => {
+                          const p = item?.payload;
+                          if (name === "Male") {
+                            return [
+                              `${value.toLocaleString()}${memberUnitSuffix} (${(p?.maleCount ?? 0).toLocaleString()} M · ${p?.maleSharePct ?? 0}% share)`,
+                              "Male",
+                            ];
+                          }
+                          return [
+                            `${value.toLocaleString()}${memberUnitSuffix} (${(p?.femaleCount ?? 0).toLocaleString()} F · ${p?.femaleSharePct ?? 0}% share · GPI ${p?.gpi ?? "N/A"})`,
+                            "Female",
+                          ];
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar
+                        dataKey="maleValue"
+                        name="Male"
+                        stackId="liv_sdd"
+                        fill="#38bdf8"
+                        cursor="pointer"
+                        onClick={(d: { barangayGeoCode?: string }) =>
+                          d?.barangayGeoCode &&
+                          handleToggleBarangayScope(d.barangayGeoCode)
+                        }
+                      />
+                      <Bar
+                        dataKey="femaleValue"
+                        name="Female"
+                        stackId="liv_sdd"
+                        fill="#ec4899"
+                        radius={[0, 4, 4, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={livelihoodChartData}
+                      layout="vertical"
+                      margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke={gridStrokeColor}
+                        horizontal={false}
+                      />
+                      <XAxis
+                        type="number"
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                        unit={unitMode === "rate" ? "%" : ""}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="barangayName"
+                        width={96}
+                        tick={{ fill: axisTickColor, fontSize: 11 }}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(
+                          value: number,
+                          name: string,
+                          item: {
+                            dataKey?: string | number;
+                            payload?: {
+                              fisherfolkSdd?: { male: number; female: number };
+                              farmerSdd?: { male: number; female: number };
+                              unemployedSdd?: { male: number; female: number };
+                              underemployedSdd?: {
+                                male: number;
+                                female: number;
+                              };
+                            };
+                          },
+                        ) => {
+                          const p = item?.payload;
+                          const sdd =
+                            item?.dataKey === "fisherfolkValue"
+                              ? p?.fisherfolkSdd
+                              : item?.dataKey === "farmerValue"
+                                ? p?.farmerSdd
+                                : item?.dataKey === "unemployedValue"
+                                  ? p?.unemployedSdd
+                                  : p?.underemployedSdd;
+                          const splitStr = sdd
+                            ? ` [${sdd.male}M / ${sdd.female}F]`
+                            : "";
+                          return [
+                            `${value.toLocaleString()}${unitSuffix}${splitStr}`,
+                            name,
+                          ];
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar
+                        dataKey="fisherfolkValue"
+                        name="Fisherfolk (Sec E18)"
+                        fill="#06b6d4"
+                        radius={[0, 3, 3, 0]}
+                        cursor="pointer"
+                        onClick={(d: { barangayGeoCode?: string }) =>
+                          d?.barangayGeoCode &&
+                          handleToggleBarangayScope(d.barangayGeoCode)
+                        }
+                      />
+                      <Bar
+                        dataKey="farmerValue"
+                        name="Farmers (Sec E17)"
+                        fill="#10b981"
+                        radius={[0, 3, 3, 0]}
+                      />
+                      <Bar
+                        dataKey="unemployedValue"
+                        name="Unemployed"
+                        fill="#f43f5e"
+                        radius={[0, 3, 3, 0]}
+                      />
+                      <Bar
+                        dataKey="underemployedValue"
+                        name="Underemployed"
+                        fill="#a855f7"
+                        radius={[0, 3, 3, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: SOCIAL PROTECTION (4Ps GAP), VULNERABLE SECTORS & WASH (2 Paired Charts) */}
         {activeTab === "social_protection_wash" && (
           <div className="grid gap-5 lg:grid-cols-2">
-            {/* Tab 3 Left Chart: 4Ps Coverage vs. Unreached Poor (no_4ps_poor Gap) Stacked Bar Chart */}
+            {/* Tab 4 Left Chart: 4Ps Coverage vs. Unreached Poor (no_4ps_poor Gap) Stacked Bar Chart (HH-grain) */}
             <div className="flex flex-col rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -1051,8 +1707,8 @@ export const AnalyticsDashboardPage: React.FC = () => {
                     M)
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Stacks 4Ps-Covered Poor HH against Left-Behind Indigent
-                    Households (poor = 1 AND 4Ps != 1)
+                    Household-level: Stacks 4Ps-Covered Poor HH against
+                    Left-Behind Indigent Households (poor = 1 AND 4Ps != 1)
                   </p>
                 </div>
                 <button
@@ -1114,70 +1770,206 @@ export const AnalyticsDashboardPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Tab 3 Right Chart: Vulnerable Demographics & WASH/Housing Deprivations with 1-Click Map Filter */}
+            {/* Tab 4 Right Chart: Vulnerable Member SDD (M/F) OR Household WASH/Housing Deprivations */}
             <div className="flex flex-col rounded-xl border border-slate-800/90 bg-slate-950/50 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-xs font-bold text-white">
-                    Vulnerable Groups & WASH/Housing Deprivations (
-                    {selectedBarangayName})
+                    {sddMode === "sdd_split" && tab4RightMode === "member_sdd"
+                      ? `Vulnerable Member Sectors — SDD Split (${selectedBarangayName})`
+                      : sddMode === "sdd_split"
+                        ? `Household WASH, Housing & Climate Shocks (${selectedBarangayName})`
+                        : `Vulnerable Groups & WASH/Housing Deprivations (${selectedBarangayName})`}
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Click any vulnerability bar to isolate matching household
-                    GPS points on the Web-GIS Map
+                    Click any bar to isolate matching GPS points on the Web-GIS
+                    Map
                   </p>
                 </div>
+                {sddMode === "sdd_split" && (
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setTab4RightMode("member_sdd")}
+                      className={`rounded-md px-2 py-1 font-semibold transition ${
+                        tab4RightMode === "member_sdd"
+                          ? "bg-pink-600 text-white"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      Members (M / F)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTab4RightMode("hh_wash")}
+                      className={`rounded-md px-2 py-1 font-semibold transition ${
+                        tab4RightMode === "hh_wash"
+                          ? "bg-sky-600 text-white"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      WASH & Shocks (HH)
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="h-80 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={vulnerableSectorBars}
-                    layout="vertical"
-                    margin={{ top: 5, right: 24, left: 16, bottom: 5 }}
-                  >
-                    <CartesianGrid
-                      strokeDasharray="3 3"
-                      stroke={gridStrokeColor}
-                      horizontal={false}
-                    />
-                    <XAxis
-                      type="number"
-                      tick={{ fill: axisTickColor, fontSize: 10 }}
-                      unit={unitMode === "rate" ? "%" : ""}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="label"
-                      width={150}
-                      tick={{ fill: axisTickColor, fontSize: 10 }}
-                    />
-                    <Tooltip
-                      contentStyle={tooltipStyle}
-                      formatter={(value: number) => [
-                        `${value.toLocaleString()}${unitSuffix}`,
-                        "Affected Households",
-                      ]}
-                    />
-                    <Bar
-                      dataKey="value"
-                      name="Affected Households"
-                      radius={[0, 4, 4, 0]}
-                      cursor="pointer"
-                      onClick={(d: {
-                        mapCriterion?: VulnerabilityCriterionId;
-                      }) => {
-                        if (d?.mapCriterion) {
-                          handleInspectVulnerabilityOnMap(d.mapCriterion);
-                        }
-                      }}
+                {sddMode === "sdd_split" && tab4RightMode === "member_sdd" ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={memberVulnerableSddBars}
+                      layout="vertical"
+                      margin={{ top: 5, right: 24, left: 16, bottom: 5 }}
                     >
-                      {vulnerableSectorBars.map((entry) => (
-                        <Cell key={entry.id} fill={entry.color} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke={gridStrokeColor}
+                        horizontal={false}
+                      />
+                      <XAxis
+                        type="number"
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                        unit={unitMode === "rate" ? "%" : ""}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="label"
+                        width={150}
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(
+                          value: number,
+                          name: string,
+                          item: {
+                            payload?: {
+                              sdd?: {
+                                male: number;
+                                female: number;
+                                unspecified: number;
+                                total: number;
+                              };
+                            };
+                          },
+                        ) => {
+                          const sdd = item?.payload?.sdd;
+                          if (name === "Male") {
+                            return [
+                              `${value.toLocaleString()}${memberUnitSuffix} (${(sdd?.male ?? 0).toLocaleString()} M)`,
+                              "Male",
+                            ];
+                          }
+                          return [
+                            `${value.toLocaleString()}${memberUnitSuffix} (${(sdd?.female ?? 0).toLocaleString()} F)`,
+                            "Female",
+                          ];
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar
+                        dataKey="maleValue"
+                        name="Male"
+                        stackId="vuln_sdd"
+                        fill="#38bdf8"
+                        cursor="pointer"
+                        onClick={(d: {
+                          mapCriterion?: VulnerabilityCriterionId;
+                        }) => {
+                          if (d?.mapCriterion) {
+                            handleInspectVulnerabilityOnMap(d.mapCriterion);
+                          }
+                        }}
+                      />
+                      <Bar
+                        dataKey="femaleValue"
+                        name="Female"
+                        stackId="vuln_sdd"
+                        fill="#ec4899"
+                        radius={[0, 4, 4, 0]}
+                        cursor="pointer"
+                        onClick={(d: {
+                          mapCriterion?: VulnerabilityCriterionId;
+                        }) => {
+                          if (d?.mapCriterion) {
+                            handleInspectVulnerabilityOnMap(d.mapCriterion);
+                          }
+                        }}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={
+                        sddMode === "sdd_split"
+                          ? householdWashBars
+                          : vulnerableSectorBars
+                      }
+                      layout="vertical"
+                      margin={{ top: 5, right: 24, left: 16, bottom: 5 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke={gridStrokeColor}
+                        horizontal={false}
+                      />
+                      <XAxis
+                        type="number"
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                        unit={unitMode === "rate" ? "%" : ""}
+                      />
+                      <YAxis
+                        type="category"
+                        dataKey="label"
+                        width={150}
+                        tick={{ fill: axisTickColor, fontSize: 10 }}
+                      />
+                      <Tooltip
+                        contentStyle={tooltipStyle}
+                        formatter={(
+                          value: number,
+                          _name: string,
+                          item: {
+                            payload?: {
+                              sdd?: { male: number; female: number };
+                            };
+                          },
+                        ) => {
+                          const sdd = item?.payload?.sdd;
+                          const sddNote = sdd
+                            ? ` · Members: ${sdd.male}M / ${sdd.female}F`
+                            : "";
+                          return [
+                            `${value.toLocaleString()}${unitSuffix}${sddNote}`,
+                            "Affected Households",
+                          ];
+                        }}
+                      />
+                      <Bar
+                        dataKey="value"
+                        name="Affected Households"
+                        radius={[0, 4, 4, 0]}
+                        cursor="pointer"
+                        onClick={(d: {
+                          mapCriterion?: VulnerabilityCriterionId;
+                        }) => {
+                          if (d?.mapCriterion) {
+                            handleInspectVulnerabilityOnMap(d.mapCriterion);
+                          }
+                        }}
+                      >
+                        {(sddMode === "sdd_split"
+                          ? householdWashBars
+                          : vulnerableSectorBars
+                        ).map((entry) => (
+                          <Cell key={entry.id} fill={entry.color} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
               </div>
             </div>
           </div>
@@ -1383,107 +2175,260 @@ export const AnalyticsDashboardPage: React.FC = () => {
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-bold text-white">
-              Barangay Socio-Economic & Vulnerability Matrix (12 Barangays)
+              Barangay Socio-Economic & Sex-Disaggregated Matrix (12 Barangays)
             </h2>
             <p className="text-xs text-slate-400">
               Click any Barangay row to cross-filter the active charts above, or
-              launch the Web-GIS Map.
+              toggle between Headline and Sectoral SDD views.
             </p>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
-            <BarChart3 className="h-4 w-4 text-sky-400" />
-            <span className="text-slate-400">Active Scope:</span>
-            <span className="font-bold text-sky-300">
-              {selectedBarangayName}
-            </span>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setMatrixViewMode("headline")}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  matrixViewMode === "headline"
+                    ? "bg-sky-600 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Headline + Sex Ratio
+              </button>
+              <button
+                type="button"
+                onClick={() => setMatrixViewMode("sdd_sectoral")}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  matrixViewMode === "sdd_sectoral"
+                    ? "bg-pink-600 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                SDD Sectoral (M / F)
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <BarChart3 className="h-4 w-4 text-sky-400" />
+              <span className="text-slate-400">Scope:</span>
+              <span className="font-bold text-sky-300">
+                {selectedBarangayName}
+              </span>
+            </div>
           </div>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                <th className="pb-2.5">Barangay (PSGC)</th>
-                <th className="pb-2.5 text-right">Households</th>
-                <th className="pb-2.5 text-right">Population</th>
-                <th className="pb-2.5 text-right">Poor HH</th>
-                <th className="pb-2.5 text-right">Poverty Rate</th>
-                <th className="pb-2.5 text-right">Near-Poor (+5%)</th>
-                <th className="pb-2.5 text-right">Electricity</th>
-                <th className="pb-2.5 text-right">Home Internet</th>
-                <th className="pb-2.5 text-right">4Ps Coverage</th>
-                <th className="pb-2.5 text-right">GIS Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {rows.map((r) => {
-                const isSelected = selectedBarangayCode === r.barangayGeoCode;
-                return (
-                  <tr
-                    key={r.barangayGeoCode}
-                    onClick={() => handleToggleBarangayScope(r.barangayGeoCode)}
-                    className={`cursor-pointer transition ${
-                      isSelected
-                        ? "bg-sky-500/15 hover:bg-sky-500/20"
-                        : "hover:bg-slate-800/40"
-                    }`}
-                  >
-                    <td className="py-2.5">
-                      <span className="font-semibold text-white">
-                        Brgy. {r.barangayName}
-                      </span>
-                      <span className="ml-2 font-mono text-[10px] text-slate-500">
-                        {r.barangayGeoCode}
-                      </span>
-                      {isSelected && (
-                        <span className="ml-2 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-sky-300">
-                          Active Filter
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-slate-200">
-                      {r.totalHouseholds.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-slate-300">
-                      {r.totalPopulation.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-rose-300">
-                      {r.poorHouseholds.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 text-right font-mono font-bold text-rose-400">
-                      {r.poor_rate.toFixed(1)}%
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-amber-300">
-                      {r.near_poor_5_rate.toFixed(1)}%
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-emerald-400">
-                      {r.electricity_rate.toFixed(1)}%
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-sky-400">
-                      {r.internet_rate.toFixed(1)}%
-                    </td>
-                    <td className="py-2.5 text-right font-mono text-indigo-300">
-                      {r.beneficiary_4ps_rate.toFixed(1)}%
-                    </td>
-                    <td
-                      className="py-2.5 text-right"
-                      onClick={(e) => e.stopPropagation()}
+          {matrixViewMode === "headline" ? (
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                  <th className="pb-2.5">Barangay (PSGC)</th>
+                  <th className="pb-2.5 text-right">Households</th>
+                  <th className="pb-2.5 text-right">Population</th>
+                  <th className="pb-2.5 text-right text-sky-400">Male</th>
+                  <th className="pb-2.5 text-right text-pink-400">Female</th>
+                  {hasAnyUnspecifiedInMatrix && (
+                    <th className="pb-2.5 text-right text-amber-300">Unspec.</th>
+                  )}
+                  <th className="pb-2.5 text-right">Sex Ratio</th>
+                  <th className="pb-2.5 text-right">Poverty Rate</th>
+                  <th className="pb-2.5 text-right">Electricity</th>
+                  <th className="pb-2.5 text-right">Home Internet</th>
+                  <th className="pb-2.5 text-right">4Ps</th>
+                  <th className="pb-2.5 text-right">GIS</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {rows.map((r) => {
+                  const isSelected = selectedBarangayCode === r.barangayGeoCode;
+                  const rep = reportRowByCode.get(r.barangayGeoCode);
+                  const males = rep?.totalMales ?? r.totalMales;
+                  const females = rep?.totalFemales ?? r.totalFemales;
+                  const unspec =
+                    rep?.totalUnspecifiedSex ?? r.totalUnspecifiedSex;
+                  const sr =
+                    rep?.sexRatio ??
+                    r.sexRatio ??
+                    computeSexRatio(males, females);
+                  return (
+                    <tr
+                      key={r.barangayGeoCode}
+                      onClick={() =>
+                        handleToggleBarangayScope(r.barangayGeoCode)
+                      }
+                      className={`cursor-pointer transition ${
+                        isSelected
+                          ? "bg-sky-500/15 hover:bg-sky-500/20"
+                          : "hover:bg-slate-800/40"
+                      }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setActivePage("map")}
-                        className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/20"
+                      <td className="py-2.5">
+                        <span className="font-semibold text-white">
+                          Brgy. {r.barangayName}
+                        </span>
+                        <span className="ml-2 font-mono text-[10px] text-slate-500">
+                          {r.barangayGeoCode}
+                        </span>
+                        {isSelected && (
+                          <span className="ml-2 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-sky-300">
+                            Active Filter
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-slate-200">
+                        {r.totalHouseholds.toLocaleString()}
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-slate-300">
+                        {r.totalPopulation.toLocaleString()}
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-sky-300">
+                        {males.toLocaleString()}
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-pink-300">
+                        {females.toLocaleString()}
+                      </td>
+                      {hasAnyUnspecifiedInMatrix && (
+                        <td className="py-2.5 text-right font-mono text-amber-300">
+                          {unspec.toLocaleString()}
+                        </td>
+                      )}
+                      <td className="py-2.5 text-right font-mono text-slate-300">
+                        {sr !== null ? sr.toFixed(1) : "N/A"}
+                      </td>
+                      <td className="py-2.5 text-right font-mono font-bold text-rose-400">
+                        {r.poor_rate.toFixed(1)}%
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-emerald-400">
+                        {r.electricity_rate.toFixed(1)}%
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-sky-400">
+                        {r.internet_rate.toFixed(1)}%
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-indigo-300">
+                        {r.beneficiary_4ps_rate.toFixed(1)}%
+                      </td>
+                      <td
+                        className="py-2.5 text-right"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <MapPin className="h-3 w-3" />
-                        <span>Map</span>
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        <button
+                          type="button"
+                          onClick={() => setActivePage("map")}
+                          className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/20"
+                        >
+                          <MapPin className="h-3 w-3" />
+                          <span>Map</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
+                  <th className="pb-2.5">Barangay (PSGC)</th>
+                  <th className="pb-2.5 text-right">Population (M / F)</th>
+                  <th className="pb-2.5 text-right">Sex Ratio</th>
+                  <th className="pb-2.5 text-right">OSY (M / F)</th>
+                  <th className="pb-2.5 text-right">Seniors (M / F)</th>
+                  <th className="pb-2.5 text-right">PWD (M / F)</th>
+                  <th className="pb-2.5 text-right">Solo Parents (M / F)</th>
+                  <th className="pb-2.5 text-right">Fisherfolk (M / F)</th>
+                  <th className="pb-2.5 text-right">Farmers (M / F)</th>
+                  <th className="pb-2.5 text-right">Unemployed (M / F)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {reportRows.map((r) => {
+                  const isSelected = selectedBarangayCode === r.barangayGeoCode;
+                  const sdd = r.memberSdd;
+                  const pop =
+                    sdd?.population ??
+                    createSddCount(
+                      r.totalMales,
+                      r.totalFemales,
+                      r.totalUnspecifiedSex ?? 0,
+                    );
+                  const sr =
+                    r.sexRatio ?? computeSexRatio(pop.male, pop.female);
+                  return (
+                    <tr
+                      key={r.barangayGeoCode}
+                      onClick={() =>
+                        handleToggleBarangayScope(r.barangayGeoCode)
+                      }
+                      className={`cursor-pointer transition ${
+                        isSelected
+                          ? "bg-sky-500/15 hover:bg-sky-500/20"
+                          : "hover:bg-slate-800/40"
+                      }`}
+                    >
+                      <td className="py-2.5">
+                        <span className="font-semibold text-white">
+                          Brgy. {r.barangayName}
+                        </span>
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                          {r.barangayGeoCode}
+                        </span>
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit sdd={pop} compact />
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-slate-300">
+                        {sr !== null ? sr.toFixed(1) : "N/A"}
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.outOfSchoolYouth ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.seniorCitizens ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.pwd ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.soloParents ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.fisherfolk ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.farmer ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <SddInlineSplit
+                          sdd={sdd?.unemployed ?? createSddCount(0, 0, 0)}
+                          compact
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>

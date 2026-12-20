@@ -115,6 +115,7 @@ async function fetchAggregatedBarangayRows(
     barangayGeoCode,
     criteria,
     matchMode,
+    sexFilter: 'ALL' as const,
     waiverOnly: false,
     search: '',
     format: 'xlsx' as const,

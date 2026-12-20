@@ -2,10 +2,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { createSddCount } from "@cbms/shared";
 import {
   KpiCarouselZone,
   type DashboardKpiCardItem,
 } from "../KpiCarouselZone.js";
+import { SddInlineSplit } from "../SddInlineSplit.js";
 
 const DummyIcon: React.FC<{ className?: string }> = ({ className }) =>
   React.createElement("svg", { className, "data-icon": "dummy" });
@@ -143,5 +145,29 @@ describe("KpiCarouselZone Component Rendering & Extensibility", () => {
     assert.match(html, /Inspect Senior Citizen households on map/);
     assert.match(html, /Persons with Disability \(PWD\)/);
     assert.match(html, /Inspect PWD households on map/);
+  });
+
+  it("renders SddInlineSplit with Male/Female counts and surfaces Unspecified only when > 0", () => {
+    const cleanHtml = renderToStaticMarkup(
+      React.createElement(SddInlineSplit, {
+        sdd: createSddCount(1375, 1310, 0),
+        showPercentages: true,
+      }),
+    );
+    assert.match(cleanHtml, /1,375M/);
+    assert.match(cleanHtml, /51\.2%/);
+    assert.match(cleanHtml, /1,310F/);
+    assert.match(cleanHtml, /48\.8%/);
+    assert.equal(cleanHtml.includes("U"), false);
+
+    const unspecHtml = renderToStaticMarkup(
+      React.createElement(SddInlineSplit, {
+        sdd: createSddCount(100, 95, 5),
+        showPercentages: false,
+      }),
+    );
+    assert.match(unspecHtml, /100M/);
+    assert.match(unspecHtml, /95F/);
+    assert.match(unspecHtml, /5U/);
   });
 });

@@ -1,16 +1,31 @@
 import ExcelJS from 'exceljs';
 import { writeToString } from '@fast-csv/format';
 import {
+  AGE_SEX_COHORTS,
   CBMS_REPORT_INDICATORS,
   REPORT_INDICATOR_MAP,
   canAccessMemberData,
+  computeGenderParityIndex,
+  computeSexRatio,
+  computeSexSharePct,
+  createEmptyAgeCohorts,
+  createSddCount,
   getRequiredTablesForIndicators,
+  hasUnspecifiedSex,
+  sumAgeCohorts,
+  sumSddCounts,
+  type AgeSexCohortId,
   type BarangayAggregatedReportRow,
+  type BarangayMemberSddBreakdown,
   type HouseholdReportRosterRow,
   type MemberReportRosterRow,
+  type MemberSexLabel,
   type ReportFilterQuery,
   type ReportIndicatorId,
   type ReportPreviewResponse,
+  type ReportSummarySddTotals,
+  type SexDisaggregatedCount,
+  type SexFilterMode,
   type UserRole,
 } from '@cbms/shared';
 import { pool } from '../../db/kysely.js';
@@ -220,43 +235,197 @@ export function countHouseholdFamiliesFromB02(
 }
 
 /**
+ * Maps an API SexFilterMode to the canonical CBMS Section A `a03_sex` code (`1=Male`, `2=Female`).
+ */
+export function getSexFilterSqlCode(sexFilter?: SexFilterMode): 1 | 2 | null {
+  if (sexFilter === 'MALE') return 1;
+  if (sexFilter === 'FEMALE') return 2;
+  return null;
+}
+
+/**
+ * Deterministic helper to partition a total count into Male/Female/Unspecified while guaranteeing
+ * exact reconciliation (`male + female + unspecified === total`).
+ */
+export function splitCountBySexRatio(
+  total: number,
+  maleRatio: number,
+  unspecified = 0,
+): SexDisaggregatedCount {
+  const safeTotal = Math.max(0, Math.round(total));
+  const safeUnspec = Math.min(safeTotal, Math.max(0, Math.round(unspecified)));
+  const known = safeTotal - safeUnspec;
+  const clampedRatio = Math.min(1, Math.max(0, maleRatio));
+  const male = Math.round(known * clampedRatio);
+  const female = Math.max(0, known - male);
+  return createSddCount(male, female, safeUnspec);
+}
+
+/**
+ * Aggregates ReportSummarySddTotals across a list of BarangayAggregatedReportRow entries.
+ */
+export function buildBarangaySummarySddTotals(
+  rows: readonly BarangayAggregatedReportRow[],
+): ReportSummarySddTotals {
+  const population = sumSddCounts(
+    rows.map((r) =>
+      r.memberSdd?.population ??
+      createSddCount(
+        r.totalMales,
+        r.totalFemales,
+        r.totalUnspecifiedSex ?? Math.max(0, r.totalPopulation - r.totalMales - r.totalFemales),
+      ),
+    ),
+  );
+  const outOfSchoolYouth = sumSddCounts(rows.map((r) => r.memberSdd?.outOfSchoolYouth));
+  const seniorCitizens = sumSddCounts(rows.map((r) => r.memberSdd?.seniorCitizens));
+  const pwd = sumSddCounts(rows.map((r) => r.memberSdd?.pwd));
+  const soloParents = sumSddCounts(rows.map((r) => r.memberSdd?.soloParents));
+  const fisherfolk = sumSddCounts(rows.map((r) => r.memberSdd?.fisherfolk));
+  const farmer = sumSddCounts(rows.map((r) => r.memberSdd?.farmer));
+  const unemployed = sumSddCounts(rows.map((r) => r.memberSdd?.unemployed));
+  const ageCohorts = sumAgeCohorts(rows.map((r) => r.memberSdd?.ageCohorts));
+
+  const allDynamicCounts: Array<SexDisaggregatedCount | undefined> = [
+    population,
+    outOfSchoolYouth,
+    seniorCitizens,
+    pwd,
+    soloParents,
+    fisherfolk,
+    farmer,
+    unemployed,
+    ...AGE_SEX_COHORTS.map((c) => ageCohorts[c.id]),
+  ];
+  for (const r of rows) {
+    if (r.memberSdd?.indicatorSdd) {
+      allDynamicCounts.push(...Object.values(r.memberSdd.indicatorSdd));
+    }
+  }
+
+  return {
+    population,
+    sexRatio: computeSexRatio(population.male, population.female),
+    hasUnspecifiedSex: hasUnspecifiedSex(allDynamicCounts),
+    outOfSchoolYouth,
+    seniorCitizens,
+    pwd,
+    soloParents,
+    fisherfolk,
+    farmer,
+    unemployed,
+    ageCohorts,
+  };
+}
+
+function countMembersBySex(
+  members: readonly MemberReportRosterRow[],
+  predicate?: (m: MemberReportRosterRow) => boolean,
+): SexDisaggregatedCount {
+  let male = 0;
+  let female = 0;
+  let unspecified = 0;
+  for (const m of members) {
+    if (predicate && !predicate(m)) continue;
+    if (m.sex === 'Male') male += 1;
+    else if (m.sex === 'Female') female += 1;
+    else unspecified += 1;
+  }
+  return createSddCount(male, female, unspecified);
+}
+
+function buildMemberRosterSddTotals(
+  members: readonly MemberReportRosterRow[],
+): ReportSummarySddTotals {
+  const population = countMembersBySex(members);
+  const outOfSchoolYouth = countMembersBySex(members, (m) => m.isOutOfSchoolYouth);
+  const seniorCitizens = countMembersBySex(members, (m) => m.isSeniorCitizen);
+  const pwd = countMembersBySex(members, (m) => m.isPwd);
+  const soloParents = countMembersBySex(members, (m) => m.isSoloParent);
+  const fisherfolk = countMembersBySex(members, (m) => m.isFisherfolk);
+  const farmer = countMembersBySex(members, (m) => m.isFarmer);
+  const unemployed = countMembersBySex(members, (m) => m.isUnemployed);
+
+  const ageCohorts = createEmptyAgeCohorts();
+  for (const cohort of AGE_SEX_COHORTS) {
+    ageCohorts[cohort.id] = countMembersBySex(members, (m) => {
+      if (cohort.maxAge === null) return m.age >= cohort.minAge;
+      return m.age >= cohort.minAge && m.age <= cohort.maxAge;
+    });
+  }
+
+  return {
+    population,
+    sexRatio: computeSexRatio(population.male, population.female),
+    hasUnspecifiedSex: hasUnspecifiedSex([
+      population,
+      outOfSchoolYouth,
+      seniorCitizens,
+      pwd,
+      soloParents,
+      fisherfolk,
+      farmer,
+      unemployed,
+    ]),
+    outOfSchoolYouth,
+    seniorCitizens,
+    pwd,
+    soloParents,
+    fisherfolk,
+    farmer,
+    unemployed,
+    ageCohorts,
+  };
+}
+
+/**
  * Returns a parameterized-safe SQL boolean predicate for a given ReportIndicatorId
  * when evaluated at the HOUSEHOLD grain (using EXISTS semijoins for member-level tables
  * per AGENTS.md §5: "ALWAYS use EXISTS semijoins for Member-Level (Sections A-E) filters on Household queries").
  */
-export function getHouseholdIndicatorSqlPredicate(indicatorId: ReportIndicatorId): string {
+export function getHouseholdIndicatorSqlPredicate(
+  indicatorId: ReportIndicatorId,
+  sexFilter: SexFilterMode = 'ALL',
+): string {
+  const sexCode = getSexFilterSqlCode(sexFilter);
+  const sexCond = sexCode !== null ? ` AND mdc.a03_sex = ${sexCode}` : '';
+  const mdcJoinForSex =
+    sexCode !== null
+      ? ` JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id`
+      : '';
+
   switch (indicatorId) {
     // 1. DEMOGRAPHICS & CIVIL REGISTRY
     case 'senior_citizen':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 60)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 60${sexCond})`;
     case 'adult_18_plus':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 18)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 18${sexCond})`;
     case 'children_under_5':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age < 5)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age < 5${sexCond})`;
     case 'youth_school_age':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age BETWEEN 6 AND 24)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age BETWEEN 6 AND 24${sexCond})`;
     case 'solo_parent':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id WHERE hm.household_id = h.id AND mdo.b05_solo_parent = 1)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mdo.b05_solo_parent = 1${sexCond})`;
     case 'pregnant_or_lactating':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id WHERE hm.household_id = h.id AND (mdo.b08_currently_pregnant = 1 OR mdo.b09_lactating_mother = 1))`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND (mdo.b08_currently_pregnant = 1 OR mdo.b09_lactating_mother = 1)${sexCond})`;
     case 'unregistered_birth_lcr':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a06_lcr_reg_status = 2)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a06_lcr_reg_status = 2${sexCond})`;
     case 'no_philsys_id':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id WHERE hm.household_id = h.id AND mdo.b03_phil_id = 2)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mdo.b03_phil_id = 2${sexCond})`;
 
     // 2. EDUCATION, LITERACY & TVET
     case 'out_of_school_youth':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id LEFT JOIN public.member_education med ON med.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age BETWEEN 6 AND 24 AND COALESCE(med.d01_currently_attending_school, 2) = 2)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id LEFT JOIN public.member_education med ON med.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age BETWEEN 6 AND 24 AND COALESCE(med.d01_currently_attending_school, 2) = 2${sexCond})`;
     case 'attending_school':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_education med ON med.member_id = hm.id WHERE hm.household_id = h.id AND med.d01_currently_attending_school = 1)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_education med ON med.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND med.d01_currently_attending_school = 1${sexCond})`;
     case 'non_literate':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 10 AND mdc.a10_simple_literacy = 2)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_core mdc ON mdc.member_id = hm.id WHERE hm.household_id = h.id AND mdc.a05_age >= 10 AND mdc.a10_simple_literacy = 2${sexCond})`;
     case 'tvet_graduate_or_attending':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_education med ON med.member_id = hm.id WHERE hm.household_id = h.id AND (med.d07_tvet_graduate = 1 OR med.d08_tvet_currently_attending = 1))`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_education med ON med.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND (med.d07_tvet_graduate = 1 OR med.d08_tvet_currently_attending = 1)${sexCond})`;
 
     // 3. HEALTH, NUTRITION & DISABILITY
     case 'pwd':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id WHERE hm.household_id = h.id AND mdo.b10_pwd = 1)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_demographics_other mdo ON mdo.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mdo.b10_pwd = 1${sexCond})`;
     case 'sick_without_treatment':
       return `(COALESCE(hh_health.f01_with_member_who_has_been_sick, 0) = 1 AND COALESCE(hh_health.f02_availed_medical_treatment, 2) = 2)`;
     case 'under5_mortality':
@@ -264,17 +433,17 @@ export function getHouseholdIndicatorSqlPredicate(indicatorId: ReportIndicatorId
 
     // 4. EMPLOYMENT, LIVELIHOOD & MIGRATION
     case 'fisherfolk':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id WHERE hm.household_id = h.id AND mec.e18_fisherfolk = 1)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mec.e18_fisherfolk = 1${sexCond})`;
     case 'farmer':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id WHERE hm.household_id = h.id AND mec.e17_farmer = 1)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mec.e17_farmer = 1${sexCond})`;
     case 'unemployed':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id WHERE hm.household_id = h.id AND (mec.e01_employment_status = 2 OR mec.e13_try_look_for_work = 1))`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND (mec.e01_employment_status = 2 OR mec.e13_try_look_for_work = 1)${sexCond})`;
     case 'underemployed':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id WHERE hm.household_id = h.id AND (mec.e01_underemployment_status = 1 OR mec.e12_want_more_hours = 1))`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_economics mec ON mec.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND (mec.e01_underemployment_status = 1 OR mec.e12_want_more_hours = 1)${sexCond})`;
     case 'ofw_member':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_migration mm ON mm.member_id = hm.id WHERE hm.household_id = h.id AND mm.c02_ofi IN (1, 2, 3))`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_migration mm ON mm.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mm.c02_ofi IN (1, 2, 3)${sexCond})`;
     case 'calamity_displaced':
-      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_migration mm ON mm.member_id = hm.id WHERE hm.household_id = h.id AND mm.c06_internal_displacement = 2)`;
+      return `EXISTS (SELECT 1 FROM public.household_members hm JOIN public.member_migration mm ON mm.member_id = hm.id${mdcJoinForSex} WHERE hm.household_id = h.id AND mm.c06_internal_displacement = 2${sexCond})`;
 
     // 5. POVERTY, INCOME, FOOD SECURITY & FINANCE
     case 'poor':
@@ -771,6 +940,7 @@ export function buildSampleReportData(
   }
 
   const searchClean = (query.search ?? '').trim().toLowerCase();
+  const activeSexFilter: SexFilterMode = query.sexFilter ?? 'ALL';
 
   const matchesCriteria = (rowIndicators: readonly ReportIndicatorId[]): boolean => {
     if (query.criteria.length === 0) return true;
@@ -781,21 +951,36 @@ export function buildSampleReportData(
     return query.criteria.some((c) => set.has(c));
   };
 
-  const filteredHouseholds = allHouseholds.filter((hh) => {
-    if (query.waiverOnly && !hh.waiverConsented) return false;
-    if (!matchesCriteria(hh.matchedIndicators)) return false;
+  const filteredMembers = allMembers.filter((mem) => {
+    if (query.waiverOnly && !mem.waiverConsented) return false;
+    if (activeSexFilter === 'MALE' && mem.sex !== 'Male') return false;
+    if (activeSexFilter === 'FEMALE' && mem.sex !== 'Female') return false;
+    if (!matchesCriteria(mem.matchedIndicators)) return false;
     if (searchClean) {
-      const hay = `${hh.headName} ${hh.barangayName} ${hh.sitioPurok} ${hh.husn} ${hh.hsn}`.toLowerCase();
+      const hay = `${mem.firstName} ${mem.lastName} ${mem.barangayName} ${mem.sitioPurok} ${mem.occupation} ${mem.husn}`.toLowerCase();
       if (!hay.includes(searchClean)) return false;
     }
     return true;
   });
 
-  const filteredMembers = allMembers.filter((mem) => {
-    if (query.waiverOnly && !mem.waiverConsented) return false;
-    if (!matchesCriteria(mem.matchedIndicators)) return false;
+  const hhIdsWithMatchingSex = new Set(
+    allMembers
+      .filter((m) =>
+        activeSexFilter === 'MALE'
+          ? m.sex === 'Male'
+          : activeSexFilter === 'FEMALE'
+            ? m.sex === 'Female'
+            : true,
+      )
+      .map((m) => m.householdId),
+  );
+
+  const filteredHouseholds = allHouseholds.filter((hh) => {
+    if (query.waiverOnly && !hh.waiverConsented) return false;
+    if (activeSexFilter !== 'ALL' && !hhIdsWithMatchingSex.has(hh.id)) return false;
+    if (!matchesCriteria(hh.matchedIndicators)) return false;
     if (searchClean) {
-      const hay = `${mem.firstName} ${mem.lastName} ${mem.barangayName} ${mem.sitioPurok} ${mem.occupation} ${mem.husn}`.toLowerCase();
+      const hay = `${hh.headName} ${hh.barangayName} ${hh.sitioPurok} ${hh.husn} ${hh.hsn}`.toLowerCase();
       if (!hay.includes(searchClean)) return false;
     }
     return true;
@@ -860,6 +1045,101 @@ export function buildSampleReportData(
       const makeshiftHousingHouseholds = Math.round(poorHouseholds * 0.34);
       const disasterShockHouseholds = Math.round(totalHouseholds * 0.29);
 
+      const attendingSchoolCount = Math.round(totalPopulation * 0.29);
+      const nonLiterateCount = Math.round(totalPopulation * 0.015);
+      const tvetCount = Math.round(totalPopulation * 0.048);
+      const underemployedCount = Math.round(totalPopulation * 0.074);
+      const ofwCount = Math.round(totalHouseholds * 0.055);
+      const pregnantOrLactatingCount = Math.round(totalHouseholds * 0.052);
+      const adult18PlusCount = Math.round(totalPopulation * 0.63);
+      const childrenUnder5Count = Math.round(totalPopulation * 0.092);
+      const youthSchoolAgeCount = Math.round(totalPopulation * 0.33);
+      const unregisteredBirthCount = Math.round(totalPopulation * 0.012);
+      const noPhilsysCount = Math.round(totalPopulation * 0.068);
+      const calamityDisplacedCount = Math.round(disasterShockHouseholds * 0.22);
+
+      // Exact Age-Sex Population Pyramid cohorts guaranteed to sum to totalMales / totalFemales
+      const seniorSdd = splitCountBySexRatio(seniorCitizensCount, 0.45);
+      const cohort04 = createSddCount(
+        Math.round(totalMales * 0.094),
+        Math.round(totalFemales * 0.09),
+      );
+      const cohort514 = createSddCount(
+        Math.round(totalMales * 0.201),
+        Math.round(totalFemales * 0.195),
+      );
+      const cohort1524 = createSddCount(
+        Math.round(totalMales * 0.188),
+        Math.round(totalFemales * 0.182),
+      );
+      const cohort2559 = createSddCount(
+        Math.max(0, totalMales - cohort04.male - cohort514.male - cohort1524.male - seniorSdd.male),
+        Math.max(
+          0,
+          totalFemales - cohort04.female - cohort514.female - cohort1524.female - seniorSdd.female,
+        ),
+      );
+
+      const osySdd = splitCountBySexRatio(outOfSchoolYouthCount, 0.56);
+      const attendingSdd = splitCountBySexRatio(attendingSchoolCount, 0.505);
+      const nonLitSdd = splitCountBySexRatio(nonLiterateCount, 0.52);
+      const tvetSdd = splitCountBySexRatio(tvetCount, 0.54);
+      const pwdSdd = splitCountBySexRatio(pwdCount, 0.52);
+      const soloParentSdd = splitCountBySexRatio(soloParentCount, 0.22);
+      const pregnantLactatingSdd = createSddCount(0, pregnantOrLactatingCount, 0);
+      const fisherfolkSdd = splitCountBySexRatio(fisherfolkCount, 0.82);
+      const farmerSdd = splitCountBySexRatio(farmerCount, 0.68);
+      const unemployedSdd = splitCountBySexRatio(unemployedCount, 0.54);
+      const underemployedSdd = splitCountBySexRatio(underemployedCount, 0.58);
+      const ofwSdd = splitCountBySexRatio(ofwCount, 0.46);
+
+      const indicatorSdd: Partial<Record<ReportIndicatorId, SexDisaggregatedCount>> = {
+        senior_citizen: seniorSdd,
+        adult_18_plus: splitCountBySexRatio(adult18PlusCount, 0.508),
+        children_under_5: cohort04,
+        youth_school_age: splitCountBySexRatio(youthSchoolAgeCount, 0.515),
+        solo_parent: soloParentSdd,
+        pregnant_or_lactating: pregnantLactatingSdd,
+        unregistered_birth_lcr: splitCountBySexRatio(unregisteredBirthCount, 0.51),
+        no_philsys_id: splitCountBySexRatio(noPhilsysCount, 0.51),
+        out_of_school_youth: osySdd,
+        attending_school: attendingSdd,
+        non_literate: nonLitSdd,
+        tvet_graduate_or_attending: tvetSdd,
+        pwd: pwdSdd,
+        fisherfolk: fisherfolkSdd,
+        farmer: farmerSdd,
+        unemployed: unemployedSdd,
+        underemployed: underemployedSdd,
+        ofw_member: ofwSdd,
+        calamity_displaced: splitCountBySexRatio(calamityDisplacedCount, 0.51),
+      };
+
+      const memberSdd: BarangayMemberSddBreakdown = {
+        population: createSddCount(totalMales, totalFemales, 0),
+        ageCohorts: {
+          '0_4': cohort04,
+          '5_14': cohort514,
+          '15_24': cohort1524,
+          '25_59': cohort2559,
+          '60_plus': seniorSdd,
+        },
+        outOfSchoolYouth: osySdd,
+        attendingSchool: attendingSdd,
+        nonLiterate: nonLitSdd,
+        tvet: tvetSdd,
+        seniorCitizens: seniorSdd,
+        pwd: pwdSdd,
+        soloParents: soloParentSdd,
+        pregnantOrLactating: pregnantLactatingSdd,
+        fisherfolk: fisherfolkSdd,
+        farmer: farmerSdd,
+        unemployed: unemployedSdd,
+        underemployed: underemployedSdd,
+        ofw: ofwSdd,
+        indicatorSdd,
+      };
+
       const indicatorCounts: Record<string, number> = {
         poor: poorHouseholds,
         near_poor_5: nearPoor5Households,
@@ -873,25 +1153,26 @@ export function buildSampleReportData(
         aics_or_lgu_assistance: Math.round(poorHouseholds * 0.42),
         no_philhealth: Math.round(poorHouseholds * 0.19),
         out_of_school_youth: outOfSchoolYouthCount,
-        attending_school: Math.round(totalPopulation * 0.29),
-        non_literate: Math.round(totalPopulation * 0.015),
-        tvet_graduate_or_attending: Math.round(totalPopulation * 0.048),
+        attending_school: attendingSchoolCount,
+        non_literate: nonLiterateCount,
+        tvet_graduate_or_attending: tvetCount,
         senior_citizen: seniorCitizensCount,
-        children_under_5: Math.round(totalPopulation * 0.092),
-        youth_school_age: Math.round(totalPopulation * 0.33),
+        adult_18_plus: adult18PlusCount,
+        children_under_5: childrenUnder5Count,
+        youth_school_age: youthSchoolAgeCount,
         solo_parent: soloParentCount,
-        pregnant_or_lactating: Math.round(totalHouseholds * 0.052),
-        unregistered_birth_lcr: Math.round(totalPopulation * 0.012),
-        no_philsys_id: Math.round(totalPopulation * 0.068),
+        pregnant_or_lactating: pregnantOrLactatingCount,
+        unregistered_birth_lcr: unregisteredBirthCount,
+        no_philsys_id: noPhilsysCount,
         pwd: pwdCount,
         sick_without_treatment: Math.round(poorHouseholds * 0.24),
         under5_mortality: Math.max(0, Math.round(poorHouseholds * 0.012)),
         fisherfolk: fisherfolkCount,
         farmer: farmerCount,
         unemployed: unemployedCount,
-        underemployed: Math.round(totalPopulation * 0.074),
-        ofw_member: Math.round(totalHouseholds * 0.055),
-        calamity_displaced: Math.round(disasterShockHouseholds * 0.22),
+        underemployed: underemployedCount,
+        ofw_member: ofwCount,
+        calamity_displaced: calamityDisplacedCount,
         food_insecure: foodInsecureHouseholds,
         unbanked_household: Math.round(poorHouseholds * 0.68),
         unimproved_water: unimprovedWaterHouseholds,
@@ -909,9 +1190,12 @@ export function buildSampleReportData(
 
       let matchingHouseholds = totalHouseholds;
       if (query.criteria.length > 0) {
-        const counts = query.criteria.map((c) =>
-          Math.min(totalHouseholds, indicatorCounts[c] ?? 0),
-        );
+        const counts = query.criteria.map((c) => {
+          const sdd = indicatorSdd[c];
+          if (sdd && activeSexFilter === 'MALE') return Math.min(totalHouseholds, sdd.male);
+          if (sdd && activeSexFilter === 'FEMALE') return Math.min(totalHouseholds, sdd.female);
+          return Math.min(totalHouseholds, indicatorCounts[c] ?? 0);
+        });
         if (query.matchMode === 'all') {
           const minCount = Math.min(...counts);
           matchingHouseholds =
@@ -944,6 +1228,9 @@ export function buildSampleReportData(
         totalPopulation,
         totalMales,
         totalFemales,
+        totalUnspecifiedSex: 0,
+        sexRatio: computeSexRatio(totalMales, totalFemales),
+        memberSdd,
         matchingHouseholds,
         matchingRate,
         poorHouseholds,
@@ -954,9 +1241,9 @@ export function buildSampleReportData(
         no4psPoorHouseholds,
         outOfSchoolYouthCount,
         householdsWithOsy,
-        attendingSchoolCount: indicatorCounts.attending_school ?? 0,
-        nonLiterateCount: indicatorCounts.non_literate ?? 0,
-        tvetCount: indicatorCounts.tvet_graduate_or_attending ?? 0,
+        attendingSchoolCount,
+        nonLiterateCount,
+        tvetCount,
         seniorCitizensCount,
         householdsWithSenior,
         pwdCount,
@@ -965,8 +1252,8 @@ export function buildSampleReportData(
         fisherfolkCount,
         farmerCount,
         unemployedCount,
-        underemployedCount: indicatorCounts.underemployed ?? 0,
-        ofwCount: indicatorCounts.ofw_member ?? 0,
+        underemployedCount,
+        ofwCount,
         foodInsecureHouseholds,
         unimprovedWaterHouseholds,
         unimprovedSanitationHouseholds,
@@ -995,6 +1282,33 @@ export function buildSampleReportData(
         ? filteredHouseholds.length
         : filteredMembers.length;
 
+  const hhRosterPopSdd = createSddCount(
+    filteredHouseholds.reduce((s, h) => s + h.males, 0),
+    filteredHouseholds.reduce((s, h) => s + h.females, 0),
+    filteredHouseholds.reduce(
+      (s, h) => s + Math.max(0, h.hhSize - h.males - h.females),
+      0,
+    ),
+  );
+
+  const sddTotals: ReportSummarySddTotals =
+    query.reportType === 'BARANGAY_SUMMARY'
+      ? buildBarangaySummarySddTotals(barangayRows)
+      : query.reportType === 'MEMBER_ROSTER'
+        ? buildMemberRosterSddTotals(filteredMembers)
+        : {
+            population: hhRosterPopSdd,
+            sexRatio: computeSexRatio(hhRosterPopSdd.male, hhRosterPopSdd.female),
+            hasUnspecifiedSex: hhRosterPopSdd.unspecified > 0,
+            outOfSchoolYouth: createSddCount(0, 0, 0),
+            seniorCitizens: createSddCount(0, 0, 0),
+            pwd: createSddCount(0, 0, 0),
+            soloParents: createSddCount(0, 0, 0),
+            fisherfolk: createSddCount(0, 0, 0),
+            farmer: createSddCount(0, 0, 0),
+            unemployed: createSddCount(0, 0, 0),
+          };
+
   return {
     summary: {
       surveyYear: query.surveyYear,
@@ -1002,6 +1316,7 @@ export function buildSampleReportData(
       barangayGeoCode: query.barangayGeoCode,
       criteria: query.criteria,
       matchMode: query.matchMode,
+      sexFilter: activeSexFilter,
       waiverOnly: Boolean(query.waiverOnly),
       usingSampleFallback: true,
       totalMatchingRows,
@@ -1012,7 +1327,9 @@ export function buildSampleReportData(
       totalPopulationCovered:
         query.reportType === 'BARANGAY_SUMMARY'
           ? barangayRows.reduce((s, r) => s + r.totalPopulation, 0)
-          : filteredHouseholds.reduce((s, r) => s + r.hhSize, 0),
+          : query.reportType === 'MEMBER_ROSTER'
+            ? filteredMembers.length
+            : filteredHouseholds.reduce((s, r) => s + r.hhSize, 0),
       totalPoorHouseholds:
         query.reportType === 'BARANGAY_SUMMARY'
           ? barangayRows.reduce((s, r) => s + r.poorHouseholds, 0)
@@ -1033,6 +1350,7 @@ export function buildSampleReportData(
         query.reportType === 'BARANGAY_SUMMARY'
           ? barangayRows.reduce((s, r) => s + r.pwdCount, 0)
           : filteredMembers.filter((m) => m.isPwd).length,
+      sddTotals,
       prunedHouseholdTablesJoined: Array.from(householdTables),
       prunedMemberTablesJoined: Array.from(memberTables),
     },
@@ -1065,12 +1383,16 @@ export async function executeReportQuery(
 ): Promise<ReportPreviewResponse> {
   const { householdTables, memberTables } = getRequiredTablesForIndicators(query.criteria);
   const includeMemberData = canAccessMemberData(role);
+  const activeSexFilter: SexFilterMode = query.sexFilter ?? 'ALL';
+  const sexCode = getSexFilterSqlCode(activeSexFilter);
 
   // Build dynamic WHERE predicates from active criteria:
   // - BARANGAY_SUMMARY & HOUSEHOLD_ROSTER use EXISTS semijoins for member-level criteria
   // - MEMBER_ROSTER evaluates member-level criteria directly on the individual member row
   const joinOp = query.matchMode === 'any' ? ' OR ' : ' AND ';
-  const hhCriteriaPredicates = query.criteria.map((c) => getHouseholdIndicatorSqlPredicate(c));
+  const hhCriteriaPredicates = query.criteria.map((c) =>
+    getHouseholdIndicatorSqlPredicate(c, activeSexFilter),
+  );
   const criteriaWhereClause =
     hhCriteriaPredicates.length > 0 ? `(${hhCriteriaPredicates.join(joinOp)})` : 'TRUE';
 
@@ -1085,8 +1407,25 @@ export async function executeReportQuery(
     brgyClause = `AND b.barangay_geo_code = $${params.length}`;
   }
 
+  let hhSexClause = '';
+  let memSexClause = '';
+  if (sexCode !== null) {
+    params.push(sexCode);
+    const sexParamIdx = params.length;
+    hhSexClause = `AND EXISTS (
+      SELECT 1
+      FROM public.household_members hm_sx
+      JOIN public.member_demographics_core mdc_sx ON mdc_sx.member_id = hm_sx.id
+      WHERE hm_sx.household_id = h.id AND mdc_sx.a03_sex = $${sexParamIdx}
+    )`;
+    memSexClause = `AND mdc.a03_sex = $${sexParamIdx}`;
+  }
+
   const waiverClause = query.waiverOnly
     ? `AND COALESCE(h.agree_to_sign_the_waiver, 1) = 1`
+    : '';
+  const memberWaiverClause = query.waiverOnly
+    ? `AND COALESCE(h_m.agree_to_sign_the_waiver, 1) = 1`
     : '';
 
   let brgySearchClause = '';
@@ -1127,9 +1466,55 @@ export async function executeReportQuery(
     const dynamicCriteriaSelects = query.criteria
       .map(
         (c) =>
-          `, COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate(c)} ${waiverClause})::int AS "crit_${c}"`,
+          `, COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate(c, activeSexFilter)} ${waiverClause})::int AS "crit_${c}"`,
       )
       .join('\n          ');
+
+    const memberCriteriaIds = query.criteria.filter(
+      (c) => REPORT_INDICATOR_MAP.get(c)?.level === 'MEMBER',
+    );
+
+    const sddFilterTriple = (prefix: string, pred: string) => `
+            COUNT(hm_m.id) FILTER (WHERE (${pred}) AND mdc.a03_sex = 1)::int AS "${prefix}_m",
+            COUNT(hm_m.id) FILTER (WHERE (${pred}) AND mdc.a03_sex = 2)::int AS "${prefix}_f",
+            COUNT(hm_m.id) FILTER (WHERE (${pred}) AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2)))::int AS "${prefix}_u"`;
+
+    const outerSddTriple = (prefix: string) => `
+          COALESCE(MAX(member_sdd_agg."${prefix}_m"), 0)::int AS "${prefix}_m",
+          COALESCE(MAX(member_sdd_agg."${prefix}_f"), 0)::int AS "${prefix}_f",
+          COALESCE(MAX(member_sdd_agg."${prefix}_u"), 0)::int AS "${prefix}_u"`;
+
+    const coreSddSpecs: ReadonlyArray<{ prefix: string; pred: string }> = [
+      { prefix: 'sdd_pop', pred: 'TRUE' },
+      { prefix: 'sdd_age_0_4', pred: 'mdc.a05_age >= 0 AND mdc.a05_age <= 4' },
+      { prefix: 'sdd_age_5_14', pred: 'mdc.a05_age BETWEEN 5 AND 14' },
+      { prefix: 'sdd_age_15_24', pred: 'mdc.a05_age BETWEEN 15 AND 24' },
+      { prefix: 'sdd_age_25_59', pred: 'mdc.a05_age BETWEEN 25 AND 59' },
+      { prefix: 'sdd_age_60_plus', pred: 'mdc.a05_age >= 60' },
+      { prefix: 'sdd_osy', pred: getMemberIndicatorSqlPredicate('out_of_school_youth') },
+      { prefix: 'sdd_attending', pred: getMemberIndicatorSqlPredicate('attending_school') },
+      { prefix: 'sdd_non_lit', pred: getMemberIndicatorSqlPredicate('non_literate') },
+      { prefix: 'sdd_tvet', pred: getMemberIndicatorSqlPredicate('tvet_graduate_or_attending') },
+      { prefix: 'sdd_senior', pred: getMemberIndicatorSqlPredicate('senior_citizen') },
+      { prefix: 'sdd_pwd', pred: getMemberIndicatorSqlPredicate('pwd') },
+      { prefix: 'sdd_solo', pred: getMemberIndicatorSqlPredicate('solo_parent') },
+      { prefix: 'sdd_preg_lact', pred: getMemberIndicatorSqlPredicate('pregnant_or_lactating') },
+      { prefix: 'sdd_fish', pred: getMemberIndicatorSqlPredicate('fisherfolk') },
+      { prefix: 'sdd_farm', pred: getMemberIndicatorSqlPredicate('farmer') },
+      { prefix: 'sdd_unemp', pred: getMemberIndicatorSqlPredicate('unemployed') },
+      { prefix: 'sdd_underemp', pred: getMemberIndicatorSqlPredicate('underemployed') },
+      { prefix: 'sdd_ofw', pred: getMemberIndicatorSqlPredicate('ofw_member') },
+    ];
+
+    const dynamicSddInner = memberCriteriaIds
+      .map((c) => `,${sddFilterTriple(`sdd_crit_${c}`, `${getMemberIndicatorSqlPredicate(c)} ${memberWaiverClause}`)}`)
+      .join('');
+    const dynamicSddOuter = memberCriteriaIds
+      .map((c) => `,${outerSddTriple(`sdd_crit_${c}`)}`)
+      .join('');
+
+    const coreSddInner = coreSddSpecs.map((s) => sddFilterTriple(s.prefix, s.pred)).join(',');
+    const coreSddOuter = coreSddSpecs.map((s) => outerSddTriple(s.prefix)).join(',');
 
     const sqlText = `
         SELECT
@@ -1141,7 +1526,7 @@ export async function executeReportQuery(
           COALESCE(SUM(h.hh_size), 0)::int AS total_population,
           COALESCE(SUM(h.number_of_males), 0)::int AS total_males,
           COALESCE(SUM(h.number_of_females), 0)::int AS total_females,
-          COUNT(DISTINCT h.id) FILTER (WHERE ${criteriaWhereClause} ${waiverClause})::int AS matching_households,
+          COUNT(DISTINCT h.id) FILTER (WHERE ${criteriaWhereClause} ${waiverClause} ${hhSexClause})::int AS matching_households,
           COUNT(DISTINCT h.id) FILTER (WHERE COALESCE(hp.poor, 0) = 1)::int AS poor_households,
           COUNT(DISTINCT h.id) FILTER (WHERE COALESCE(hp.near_poor_5_pct, 0) = 1)::int AS near_poor_5_households,
           COUNT(DISTINCT h.id) FILTER (WHERE COALESCE(hsp.m05_a_4ps, 0) = 1)::int AS four_ps_households,
@@ -1164,7 +1549,9 @@ export async function executeReportQuery(
           COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate('makeshift_housing')})::int AS makeshift_housing_households,
           COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate('no_electricity')})::int AS no_electricity_households,
           COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate('no_internet')})::int AS no_internet_households,
-          COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate('disaster_shock')})::int AS disaster_shock_households
+          COUNT(DISTINCT h.id) FILTER (WHERE ${getHouseholdIndicatorSqlPredicate('disaster_shock')})::int AS disaster_shock_households,
+          ${coreSddOuter}
+          ${dynamicSddOuter}
           ${dynamicCriteriaSelects}
         FROM public.barangays b
         LEFT JOIN public.survey_years sy ON sy.survey_year = $1
@@ -1207,6 +1594,23 @@ export async function executeReportQuery(
           ) h_fam
           GROUP BY h_fam.barangay_geo_code
         ) fam_agg ON fam_agg.barangay_geo_code = b.barangay_geo_code
+        LEFT JOIN (
+          SELECT
+            h_m.barangay_geo_code,
+            ${coreSddInner}
+            ${dynamicSddInner}
+          FROM public.household_members hm_m
+          JOIN public.households h_m ON h_m.id = hm_m.household_id
+          JOIN public.survey_years sy_m
+            ON sy_m.id = h_m.survey_year_id
+           AND sy_m.survey_year = $1
+          LEFT JOIN public.member_demographics_core mdc ON mdc.member_id = hm_m.id
+          LEFT JOIN public.member_demographics_other mdo ON mdo.member_id = hm_m.id
+          LEFT JOIN public.member_migration mm ON mm.member_id = hm_m.id
+          LEFT JOIN public.member_education med ON med.member_id = hm_m.id
+          LEFT JOIN public.member_economics mec ON mec.member_id = hm_m.id
+          GROUP BY h_m.barangay_geo_code
+        ) member_sdd_agg ON member_sdd_agg.barangay_geo_code = b.barangay_geo_code
         WHERE 1=1 ${brgyClause} ${brgySearchClause}
         GROUP BY b.barangay_geo_code, b.name
         ORDER BY b.barangay_geo_code ASC;
@@ -1214,6 +1618,13 @@ export async function executeReportQuery(
 
     const brgyRes = await pool.query(sqlText, params);
     const barangayRows: BarangayAggregatedReportRow[] = brgyRes.rows.map((r) => {
+      const readSdd = (prefix: string): SexDisaggregatedCount =>
+        createSddCount(
+          Number(r[`${prefix}_m`] ?? 0),
+          Number(r[`${prefix}_f`] ?? 0),
+          Number(r[`${prefix}_u`] ?? 0),
+        );
+
       const totalHh = Number(r.total_households ?? 0);
       const poorHh = Number(r.poor_households ?? 0);
       const fourPsHh = Number(r.four_ps_households ?? 0);
@@ -1222,25 +1633,117 @@ export async function executeReportQuery(
       const hhSenior = Number(r.households_with_senior ?? 0);
       const hhPwd = Number(r.households_with_pwd ?? 0);
 
+      const rawMemberPop = readSdd('sdd_pop');
+      const hasMemberRows = rawMemberPop.total > 0;
+      const hhPopFallback = Number(r.total_population ?? 0);
+      const hhMalesFallback = Number(r.total_males ?? 0);
+      const hhFemalesFallback = Number(r.total_females ?? 0);
+      const popSdd = hasMemberRows
+        ? rawMemberPop
+        : createSddCount(
+            hhMalesFallback,
+            hhFemalesFallback,
+            Math.max(0, hhPopFallback - hhMalesFallback - hhFemalesFallback),
+          );
+
+      const osySdd = readSdd('sdd_osy');
+      const attendingSdd = readSdd('sdd_attending');
+      const nonLitSdd = readSdd('sdd_non_lit');
+      const tvetSdd = readSdd('sdd_tvet');
+      const seniorSdd = readSdd('sdd_senior');
+      const pwdSdd = readSdd('sdd_pwd');
+      const soloParentSdd = readSdd('sdd_solo');
+      const pregnantLactatingSdd = readSdd('sdd_preg_lact');
+      const fisherfolkSdd = readSdd('sdd_fish');
+      const farmerSdd = readSdd('sdd_farm');
+      const unemployedSdd = readSdd('sdd_unemp');
+      const underemployedSdd = readSdd('sdd_underemp');
+      const ofwSdd = readSdd('sdd_ofw');
+
+      const ageCohorts: Record<AgeSexCohortId, SexDisaggregatedCount> = {
+        '0_4': readSdd('sdd_age_0_4'),
+        '5_14': readSdd('sdd_age_5_14'),
+        '15_24': readSdd('sdd_age_15_24'),
+        '25_59': readSdd('sdd_age_25_59'),
+        '60_plus': readSdd('sdd_age_60_plus'),
+      };
+
+      const indicatorSdd: Partial<Record<ReportIndicatorId, SexDisaggregatedCount>> = {
+        out_of_school_youth: osySdd,
+        attending_school: attendingSdd,
+        non_literate: nonLitSdd,
+        tvet_graduate_or_attending: tvetSdd,
+        senior_citizen: seniorSdd,
+        pwd: pwdSdd,
+        solo_parent: soloParentSdd,
+        pregnant_or_lactating: pregnantLactatingSdd,
+        fisherfolk: fisherfolkSdd,
+        farmer: farmerSdd,
+        unemployed: unemployedSdd,
+        underemployed: underemployedSdd,
+        ofw_member: ofwSdd,
+        children_under_5: ageCohorts['0_4'],
+      };
+
+      for (const c of memberCriteriaIds) {
+        indicatorSdd[c] = readSdd(`sdd_crit_${c}`);
+      }
+
+      const memberSdd: BarangayMemberSddBreakdown = {
+        population: popSdd,
+        ageCohorts,
+        outOfSchoolYouth: osySdd,
+        attendingSchool: attendingSdd,
+        nonLiterate: nonLitSdd,
+        tvet: tvetSdd,
+        seniorCitizens: seniorSdd,
+        pwd: pwdSdd,
+        soloParents: soloParentSdd,
+        pregnantOrLactating: pregnantLactatingSdd,
+        fisherfolk: fisherfolkSdd,
+        farmer: farmerSdd,
+        unemployed: unemployedSdd,
+        underemployed: underemployedSdd,
+        ofw: ofwSdd,
+        indicatorSdd,
+      };
+
       const toRate = (n: number) => (totalHh > 0 ? Number(((n / totalHh) * 100).toFixed(1)) : 0);
+
+      const osyCount = hasMemberRows ? osySdd.total : hhOsy;
+      const seniorCount = hasMemberRows ? seniorSdd.total : hhSenior;
+      const pwdCount = hasMemberRows ? pwdSdd.total : hhPwd;
+      const soloParentCount = hasMemberRows ? soloParentSdd.total : Number(r.solo_parent_count ?? 0);
+      const fisherfolkCount = hasMemberRows ? fisherfolkSdd.total : Number(r.fisherfolk_count ?? 0);
+      const farmerCount = hasMemberRows ? farmerSdd.total : Number(r.farmer_count ?? 0);
+      const unemployedCount = hasMemberRows ? unemployedSdd.total : Number(r.unemployed_count ?? 0);
+      const attendingSchoolCount = hasMemberRows
+        ? attendingSdd.total
+        : Number(r.attending_school_count ?? 0);
+      const nonLiterateCount = hasMemberRows ? nonLitSdd.total : Number(r.non_literate_count ?? 0);
+      const tvetCount = hasMemberRows ? tvetSdd.total : Number(r.tvet_count ?? 0);
+      const underemployedCount = hasMemberRows
+        ? underemployedSdd.total
+        : Number(r.underemployed_count ?? 0);
+      const ofwCount = hasMemberRows ? ofwSdd.total : Number(r.ofw_count ?? 0);
 
       const indicatorCounts: Record<string, number> = {
         poor: poorHh,
         near_poor_5: Number(r.near_poor_5_households ?? 0),
         beneficiary_4ps: fourPsHh,
         no_4ps_poor: Number(r.no_4ps_poor_households ?? 0),
-        out_of_school_youth: hhOsy,
-        attending_school: Number(r.attending_school_count ?? 0),
-        non_literate: Number(r.non_literate_count ?? 0),
-        tvet_graduate_or_attending: Number(r.tvet_count ?? 0),
-        senior_citizen: hhSenior,
-        pwd: hhPwd,
-        solo_parent: Number(r.solo_parent_count ?? 0),
-        fisherfolk: Number(r.fisherfolk_count ?? 0),
-        farmer: Number(r.farmer_count ?? 0),
-        unemployed: Number(r.unemployed_count ?? 0),
-        underemployed: Number(r.underemployed_count ?? 0),
-        ofw_member: Number(r.ofw_count ?? 0),
+        out_of_school_youth: osyCount,
+        attending_school: attendingSchoolCount,
+        non_literate: nonLiterateCount,
+        tvet_graduate_or_attending: tvetCount,
+        senior_citizen: seniorCount,
+        pwd: pwdCount,
+        solo_parent: soloParentCount,
+        fisherfolk: fisherfolkCount,
+        farmer: farmerCount,
+        unemployed: unemployedCount,
+        underemployed: underemployedCount,
+        ofw_member: ofwCount,
         food_insecure: Number(r.food_insecure_households ?? 0),
         unimproved_water: Number(r.unimproved_water_households ?? 0),
         unimproved_sanitation: Number(r.unimproved_sanitation_households ?? 0),
@@ -1251,7 +1754,12 @@ export async function executeReportQuery(
       };
 
       for (const c of query.criteria) {
-        indicatorCounts[c] = Number(r[`crit_${c}`] ?? indicatorCounts[c] ?? 0);
+        const meta = REPORT_INDICATOR_MAP.get(c);
+        if (meta?.level === 'MEMBER' && hasMemberRows && indicatorSdd[c]) {
+          indicatorCounts[c] = indicatorSdd[c]!.total;
+        } else {
+          indicatorCounts[c] = Number(r[`crit_${c}`] ?? indicatorCounts[c] ?? 0);
+        }
       }
 
       return {
@@ -1260,9 +1768,12 @@ export async function executeReportQuery(
         totalHouseholds: totalHh,
         totalFamilies: Number(r.total_families ?? 0),
         multiFamilyHouseholds: Number(r.multi_family_households ?? 0),
-        totalPopulation: Number(r.total_population ?? 0),
-        totalMales: Number(r.total_males ?? 0),
-        totalFemales: Number(r.total_females ?? 0),
+        totalPopulation: popSdd.total,
+        totalMales: popSdd.male,
+        totalFemales: popSdd.female,
+        totalUnspecifiedSex: popSdd.unspecified,
+        sexRatio: computeSexRatio(popSdd.male, popSdd.female),
+        memberSdd,
         matchingHouseholds: matchingHh,
         matchingRate: toRate(matchingHh),
         poorHouseholds: poorHh,
@@ -1271,21 +1782,21 @@ export async function executeReportQuery(
         fourPsHouseholds: fourPsHh,
         fourPsRate: toRate(fourPsHh),
         no4psPoorHouseholds: Number(r.no_4ps_poor_households ?? 0),
-        outOfSchoolYouthCount: hhOsy,
+        outOfSchoolYouthCount: osyCount,
         householdsWithOsy: hhOsy,
-        attendingSchoolCount: Number(r.attending_school_count ?? 0),
-        nonLiterateCount: Number(r.non_literate_count ?? 0),
-        tvetCount: Number(r.tvet_count ?? 0),
-        seniorCitizensCount: hhSenior,
+        attendingSchoolCount,
+        nonLiterateCount,
+        tvetCount,
+        seniorCitizensCount: seniorCount,
         householdsWithSenior: hhSenior,
-        pwdCount: hhPwd,
+        pwdCount,
         householdsWithPwd: hhPwd,
-        soloParentCount: Number(r.solo_parent_count ?? 0),
-        fisherfolkCount: Number(r.fisherfolk_count ?? 0),
-        farmerCount: Number(r.farmer_count ?? 0),
-        unemployedCount: Number(r.unemployed_count ?? 0),
-        underemployedCount: Number(r.underemployed_count ?? 0),
-        ofwCount: Number(r.ofw_count ?? 0),
+        soloParentCount,
+        fisherfolkCount,
+        farmerCount,
+        unemployedCount,
+        underemployedCount,
+        ofwCount,
         foodInsecureHouseholds: Number(r.food_insecure_households ?? 0),
         unimprovedWaterHouseholds: Number(r.unimproved_water_households ?? 0),
         unimprovedSanitationHouseholds: Number(r.unimproved_sanitation_households ?? 0),
@@ -1297,6 +1808,8 @@ export async function executeReportQuery(
       };
     });
 
+    const sddTotals = buildBarangaySummarySddTotals(barangayRows);
+
     return {
       summary: {
         surveyYear: query.surveyYear,
@@ -1304,6 +1817,7 @@ export async function executeReportQuery(
         barangayGeoCode: query.barangayGeoCode,
         criteria: query.criteria,
         matchMode: query.matchMode,
+        sexFilter: activeSexFilter,
         waiverOnly: Boolean(query.waiverOnly),
         usingSampleFallback: false,
         totalMatchingRows: barangayRows.length,
@@ -1314,6 +1828,7 @@ export async function executeReportQuery(
         totalOutOfSchoolYouth: barangayRows.reduce((s, r) => s + r.outOfSchoolYouthCount, 0),
         totalSeniorCitizens: barangayRows.reduce((s, r) => s + r.seniorCitizensCount, 0),
         totalPwdMembers: barangayRows.reduce((s, r) => s + r.pwdCount, 0),
+        sddTotals,
         prunedHouseholdTablesJoined: Array.from(householdTables),
         prunedMemberTablesJoined: Array.from(memberTables),
       },
@@ -1357,7 +1872,10 @@ export async function executeReportQuery(
           (${getHouseholdIndicatorSqlPredicate('unimproved_water')}) AS unimproved_water,
           (${getHouseholdIndicatorSqlPredicate('makeshift_housing')}) AS makeshift_housing,
           (${getHouseholdIndicatorSqlPredicate('disaster_shock')}) AS disaster_shock,
-          COUNT(*) OVER()::int AS total_matching
+          COUNT(*) OVER()::int AS total_matching,
+          COALESCE(SUM(COALESCE(h.hh_size, 0)) OVER(), 0)::int AS total_match_pop,
+          COALESCE(SUM(COALESCE(h.number_of_males, 0)) OVER(), 0)::int AS total_match_males,
+          COALESCE(SUM(COALESCE(h.number_of_females, 0)) OVER(), 0)::int AS total_match_females
         FROM public.households h
         JOIN public.survey_years sy ON sy.id = h.survey_year_id
         JOIN public.barangays b ON b.barangay_geo_code = h.barangay_geo_code
@@ -1382,6 +1900,7 @@ export async function executeReportQuery(
         WHERE sy.survey_year = $1
           ${brgyClause}
           ${waiverClause}
+          ${hhSexClause}
           ${hhSearchClause}
           AND ${criteriaWhereClause}
         ORDER BY h.barangay_geo_code ASC, h.husn ASC
@@ -1390,6 +1909,14 @@ export async function executeReportQuery(
 
     const hhRes = await pool.query(hhSql, params);
     const totalMatching = Number(hhRes.rows[0]?.total_matching ?? 0);
+    const totalMatchPop = Number(hhRes.rows[0]?.total_match_pop ?? 0);
+    const totalMatchMales = Number(hhRes.rows[0]?.total_match_males ?? 0);
+    const totalMatchFemales = Number(hhRes.rows[0]?.total_match_females ?? 0);
+    const hhRosterPopSdd = createSddCount(
+      totalMatchMales,
+      totalMatchFemales,
+      Math.max(0, totalMatchPop - totalMatchMales - totalMatchFemales),
+    );
 
     const householdRows: HouseholdReportRosterRow[] = hhRes.rows.map((r) => {
       const matched: ReportIndicatorId[] = [];
@@ -1460,16 +1987,29 @@ export async function executeReportQuery(
         barangayGeoCode: query.barangayGeoCode,
         criteria: query.criteria,
         matchMode: query.matchMode,
+        sexFilter: activeSexFilter,
         waiverOnly: Boolean(query.waiverOnly),
         usingSampleFallback: false,
         totalMatchingRows: totalMatching,
         totalHouseholdsCovered: totalMatching,
-        totalPopulationCovered: sanitizedHouseholdRows.reduce((s, r) => s + r.hhSize, 0),
+        totalPopulationCovered: totalMatchPop,
         totalPoorHouseholds: sanitizedHouseholdRows.filter((r) => r.poor).length,
         totalFourPsHouseholds: sanitizedHouseholdRows.filter((r) => r.fourPsBeneficiary).length,
         totalOutOfSchoolYouth: sanitizedHouseholdRows.filter((r) => r.hasOutOfSchoolYouth).length,
         totalSeniorCitizens: sanitizedHouseholdRows.filter((r) => r.hasSeniorCitizen).length,
         totalPwdMembers: sanitizedHouseholdRows.filter((r) => r.hasPwd).length,
+        sddTotals: {
+          population: hhRosterPopSdd,
+          sexRatio: computeSexRatio(hhRosterPopSdd.male, hhRosterPopSdd.female),
+          hasUnspecifiedSex: hhRosterPopSdd.unspecified > 0,
+          outOfSchoolYouth: createSddCount(0, 0, 0),
+          seniorCitizens: createSddCount(0, 0, 0),
+          pwd: createSddCount(0, 0, 0),
+          soloParents: createSddCount(0, 0, 0),
+          fisherfolk: createSddCount(0, 0, 0),
+          farmer: createSddCount(0, 0, 0),
+          unemployed: createSddCount(0, 0, 0),
+        },
         prunedHouseholdTablesJoined: Array.from(householdTables),
         prunedMemberTablesJoined: Array.from(memberTables),
       },
@@ -1496,7 +2036,11 @@ export async function executeReportQuery(
         COALESCE(mdc.a01_first_name, '') AS first_name,
         COALESCE(mdc.a01_middle_name, '') AS middle_name,
         COALESCE(mdc.a01_suffix, '') AS suffix,
-        CASE WHEN mdc.a03_sex = 1 THEN 'Male' ELSE 'Female' END AS sex,
+        CASE
+          WHEN mdc.a03_sex = 1 THEN 'Male'
+          WHEN mdc.a03_sex = 2 THEN 'Female'
+          ELSE 'Unspecified'
+        END AS sex,
         COALESCE(mdc.a05_age, 0)::int AS age,
         CASE
           WHEN mdc.a02_relation_to_hh_head = 1 THEN 'Head'
@@ -1523,7 +2067,31 @@ export async function executeReportQuery(
         (COALESCE(h.agree_to_sign_the_waiver, 1) = 1) AS waiver_consented,
         h.longitude,
         h.latitude,
-        COUNT(*) OVER()::int AS total_matching
+        COUNT(*) OVER()::int AS total_matching,
+        COUNT(*) FILTER (WHERE mdc.a03_sex = 1) OVER()::int AS total_match_male,
+        COUNT(*) FILTER (WHERE mdc.a03_sex = 2) OVER()::int AS total_match_female,
+        COUNT(*) FILTER (WHERE mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2)) OVER()::int AS total_match_unspec,
+        COUNT(*) FILTER (WHERE (COALESCE(mdc.a05_age, 0) BETWEEN 6 AND 24 AND COALESCE(med.d01_currently_attending_school, 2) = 2) AND mdc.a03_sex = 1) OVER()::int AS osy_match_m,
+        COUNT(*) FILTER (WHERE (COALESCE(mdc.a05_age, 0) BETWEEN 6 AND 24 AND COALESCE(med.d01_currently_attending_school, 2) = 2) AND mdc.a03_sex = 2) OVER()::int AS osy_match_f,
+        COUNT(*) FILTER (WHERE (COALESCE(mdc.a05_age, 0) BETWEEN 6 AND 24 AND COALESCE(med.d01_currently_attending_school, 2) = 2) AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS osy_match_u,
+        COUNT(*) FILTER (WHERE COALESCE(mdc.a05_age, 0) >= 60 AND mdc.a03_sex = 1) OVER()::int AS senior_match_m,
+        COUNT(*) FILTER (WHERE COALESCE(mdc.a05_age, 0) >= 60 AND mdc.a03_sex = 2) OVER()::int AS senior_match_f,
+        COUNT(*) FILTER (WHERE COALESCE(mdc.a05_age, 0) >= 60 AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS senior_match_u,
+        COUNT(*) FILTER (WHERE COALESCE(mdo.b10_pwd, 0) = 1 AND mdc.a03_sex = 1) OVER()::int AS pwd_match_m,
+        COUNT(*) FILTER (WHERE COALESCE(mdo.b10_pwd, 0) = 1 AND mdc.a03_sex = 2) OVER()::int AS pwd_match_f,
+        COUNT(*) FILTER (WHERE COALESCE(mdo.b10_pwd, 0) = 1 AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS pwd_match_u,
+        COUNT(*) FILTER (WHERE COALESCE(mdo.b05_solo_parent, 0) = 1 AND mdc.a03_sex = 1) OVER()::int AS solo_match_m,
+        COUNT(*) FILTER (WHERE COALESCE(mdo.b05_solo_parent, 0) = 1 AND mdc.a03_sex = 2) OVER()::int AS solo_match_f,
+        COUNT(*) FILTER (WHERE COALESCE(mdo.b05_solo_parent, 0) = 1 AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS solo_match_u,
+        COUNT(*) FILTER (WHERE COALESCE(mec.e18_fisherfolk, 0) = 1 AND mdc.a03_sex = 1) OVER()::int AS fish_match_m,
+        COUNT(*) FILTER (WHERE COALESCE(mec.e18_fisherfolk, 0) = 1 AND mdc.a03_sex = 2) OVER()::int AS fish_match_f,
+        COUNT(*) FILTER (WHERE COALESCE(mec.e18_fisherfolk, 0) = 1 AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS fish_match_u,
+        COUNT(*) FILTER (WHERE COALESCE(mec.e17_farmer, 0) = 1 AND mdc.a03_sex = 1) OVER()::int AS farm_match_m,
+        COUNT(*) FILTER (WHERE COALESCE(mec.e17_farmer, 0) = 1 AND mdc.a03_sex = 2) OVER()::int AS farm_match_f,
+        COUNT(*) FILTER (WHERE COALESCE(mec.e17_farmer, 0) = 1 AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS farm_match_u,
+        COUNT(*) FILTER (WHERE (COALESCE(mec.e01_employment_status, 0) = 2 OR COALESCE(mec.e13_try_look_for_work, 0) = 1) AND mdc.a03_sex = 1) OVER()::int AS unemp_match_m,
+        COUNT(*) FILTER (WHERE (COALESCE(mec.e01_employment_status, 0) = 2 OR COALESCE(mec.e13_try_look_for_work, 0) = 1) AND mdc.a03_sex = 2) OVER()::int AS unemp_match_f,
+        COUNT(*) FILTER (WHERE (COALESCE(mec.e01_employment_status, 0) = 2 OR COALESCE(mec.e13_try_look_for_work, 0) = 1) AND (mdc.a03_sex IS NULL OR mdc.a03_sex NOT IN (1, 2))) OVER()::int AS unemp_match_u
       FROM public.household_members hm
       JOIN public.households h ON h.id = hm.household_id
       JOIN public.survey_years sy ON sy.id = h.survey_year_id
@@ -1546,6 +2114,7 @@ export async function executeReportQuery(
       WHERE sy.survey_year = $1
         ${brgyClause}
         ${waiverClause}
+        ${memSexClause}
         ${memSearchClause}
         AND ${memberCriteriaWhereClause}
       ORDER BY h.barangay_geo_code ASC, h.husn ASC, hm.line_number ASC
@@ -1553,7 +2122,8 @@ export async function executeReportQuery(
     `;
 
   const memRes = await pool.query(memSql, params);
-  const totalMatching = Number(memRes.rows[0]?.total_matching ?? 0);
+  const firstRow = memRes.rows[0];
+  const totalMatching = Number(firstRow?.total_matching ?? 0);
 
   const memberRows: MemberReportRosterRow[] = memRes.rows.map((r) => {
     const matched: ReportIndicatorId[] = [];
@@ -1571,6 +2141,9 @@ export async function executeReportQuery(
       if (!matched.includes(c)) matched.push(c);
     }
 
+    const normalizedSex: MemberSexLabel =
+      r.sex === 'Male' ? 'Male' : r.sex === 'Female' ? 'Female' : 'Unspecified';
+
     return {
       memberId: String(r.member_id),
       householdId: String(r.household_id),
@@ -1585,7 +2158,7 @@ export async function executeReportQuery(
       firstName: String(r.first_name),
       middleName: String(r.middle_name),
       suffix: String(r.suffix),
-      sex: r.sex === 'Male' ? 'Male' : 'Female',
+      sex: normalizedSex,
       age: Number(r.age ?? 0),
       relationToHead: String(r.relation_to_head),
       isSeniorCitizen: Boolean(r.is_senior),
@@ -1606,6 +2179,47 @@ export async function executeReportQuery(
     };
   });
 
+  const memPopSdd = createSddCount(
+    Number(firstRow?.total_match_male ?? 0),
+    Number(firstRow?.total_match_female ?? 0),
+    Number(firstRow?.total_match_unspec ?? 0),
+  );
+  const memOsySdd = createSddCount(
+    Number(firstRow?.osy_match_m ?? 0),
+    Number(firstRow?.osy_match_f ?? 0),
+    Number(firstRow?.osy_match_u ?? 0),
+  );
+  const memSeniorSdd = createSddCount(
+    Number(firstRow?.senior_match_m ?? 0),
+    Number(firstRow?.senior_match_f ?? 0),
+    Number(firstRow?.senior_match_u ?? 0),
+  );
+  const memPwdSdd = createSddCount(
+    Number(firstRow?.pwd_match_m ?? 0),
+    Number(firstRow?.pwd_match_f ?? 0),
+    Number(firstRow?.pwd_match_u ?? 0),
+  );
+  const memSoloSdd = createSddCount(
+    Number(firstRow?.solo_match_m ?? 0),
+    Number(firstRow?.solo_match_f ?? 0),
+    Number(firstRow?.solo_match_u ?? 0),
+  );
+  const memFishSdd = createSddCount(
+    Number(firstRow?.fish_match_m ?? 0),
+    Number(firstRow?.fish_match_f ?? 0),
+    Number(firstRow?.fish_match_u ?? 0),
+  );
+  const memFarmSdd = createSddCount(
+    Number(firstRow?.farm_match_m ?? 0),
+    Number(firstRow?.farm_match_f ?? 0),
+    Number(firstRow?.farm_match_u ?? 0),
+  );
+  const memUnempSdd = createSddCount(
+    Number(firstRow?.unemp_match_m ?? 0),
+    Number(firstRow?.unemp_match_f ?? 0),
+    Number(firstRow?.unemp_match_u ?? 0),
+  );
+
   return {
     summary: {
       surveyYear: query.surveyYear,
@@ -1613,6 +2227,7 @@ export async function executeReportQuery(
       barangayGeoCode: query.barangayGeoCode,
       criteria: query.criteria,
       matchMode: query.matchMode,
+      sexFilter: activeSexFilter,
       waiverOnly: Boolean(query.waiverOnly),
       usingSampleFallback: false,
       totalMatchingRows: totalMatching,
@@ -1620,9 +2235,30 @@ export async function executeReportQuery(
       totalPopulationCovered: totalMatching,
       totalPoorHouseholds: memberRows.filter((m) => m.householdPoor).length,
       totalFourPsHouseholds: memberRows.filter((m) => m.fourPsBeneficiary).length,
-      totalOutOfSchoolYouth: memberRows.filter((m) => m.isOutOfSchoolYouth).length,
-      totalSeniorCitizens: memberRows.filter((m) => m.isSeniorCitizen).length,
-      totalPwdMembers: memberRows.filter((m) => m.isPwd).length,
+      totalOutOfSchoolYouth: memOsySdd.total,
+      totalSeniorCitizens: memSeniorSdd.total,
+      totalPwdMembers: memPwdSdd.total,
+      sddTotals: {
+        population: memPopSdd,
+        sexRatio: computeSexRatio(memPopSdd.male, memPopSdd.female),
+        hasUnspecifiedSex: hasUnspecifiedSex([
+          memPopSdd,
+          memOsySdd,
+          memSeniorSdd,
+          memPwdSdd,
+          memSoloSdd,
+          memFishSdd,
+          memFarmSdd,
+          memUnempSdd,
+        ]),
+        outOfSchoolYouth: memOsySdd,
+        seniorCitizens: memSeniorSdd,
+        pwd: memPwdSdd,
+        soloParents: memSoloSdd,
+        fisherfolk: memFishSdd,
+        farmer: memFarmSdd,
+        unemployed: memUnempSdd,
+      },
       prunedHouseholdTablesJoined: Array.from(householdTables),
       prunedMemberTablesJoined: Array.from(memberTables),
     },
@@ -1630,9 +2266,21 @@ export async function executeReportQuery(
   };
 }
 
+function getRowSddOrFallback(
+  row: BarangayAggregatedReportRow,
+  getter: (sdd: BarangayMemberSddBreakdown) => SexDisaggregatedCount | undefined,
+  fallbackTotal: number,
+): SexDisaggregatedCount {
+  const sdd = row.memberSdd ? getter(row.memberSdd) : undefined;
+  if (sdd) return sdd;
+  return createSddCount(0, 0, Math.max(0, fallbackTotal));
+}
+
 /**
  * Maps a report response + active criteria into flat exportable records (headers + row objects)
  * for both Excel (.xlsx) and CSV (.csv) exports.
+ * Member-level indicators are sex-disaggregated (Total / Male / Female, plus Unspecified only when > 0);
+ * household-level indicators remain cleanly aggregated at household grain.
  */
 export function buildExportTabularRows(
   data: ReportPreviewResponse,
@@ -1648,61 +2296,132 @@ export function buildExportTabularRows(
     .filter((m): m is NonNullable<typeof m> => Boolean(m));
 
   if (query.reportType === 'BARANGAY_SUMMARY') {
+    const brgyRows = data.barangayRows ?? [];
+    const showUnspecified =
+      Boolean(data.summary.sddTotals?.hasUnspecifiedSex) ||
+      brgyRows.some(
+        (r) =>
+          (r.totalUnspecifiedSex ?? 0) > 0 ||
+          (r.memberSdd
+            ? hasUnspecifiedSex([
+                r.memberSdd.population,
+                r.memberSdd.outOfSchoolYouth,
+                r.memberSdd.seniorCitizens,
+                r.memberSdd.pwd,
+                r.memberSdd.soloParents,
+                r.memberSdd.fisherfolk,
+                r.memberSdd.farmer,
+                r.memberSdd.unemployed,
+                ...Object.values(r.memberSdd.indicatorSdd),
+              ])
+            : false),
+      );
+
+    const pushSddCols = (
+      cols: Array<{ key: string; header: string; width: number }>,
+      prefix: string,
+      label: string,
+    ) => {
+      cols.push({ key: `${prefix}_total`, header: `${label} - Total`, width: 22 });
+      cols.push({ key: `${prefix}_male`, header: `${label} - Male`, width: 16 });
+      cols.push({ key: `${prefix}_female`, header: `${label} - Female`, width: 17 });
+      if (showUnspecified) {
+        cols.push({ key: `${prefix}_unspec`, header: `${label} - Unspecified`, width: 18 });
+      }
+    };
+
     const baseCols: Array<{ key: string; header: string; width: number }> = [
       { key: 'barangayGeoCode', header: 'PSGC Code', width: 15 },
       { key: 'barangayName', header: 'Barangay Name', width: 22 },
       { key: 'totalHouseholds', header: 'Total Households', width: 18 },
-      { key: 'totalPopulation', header: 'Total Population', width: 18 },
+      { key: 'totalPopulation', header: 'Population (Total)', width: 18 },
+      { key: 'totalMales', header: 'Population (Male)', width: 17 },
+      { key: 'totalFemales', header: 'Population (Female)', width: 18 },
+      ...(showUnspecified
+        ? [{ key: 'totalUnspecifiedSex', header: 'Population (Unspecified)', width: 21 }]
+        : []),
+      { key: 'sexRatio', header: 'Sex Ratio (M/100F)', width: 18 },
       { key: 'matchingHouseholds', header: 'Matching Filter Count', width: 22 },
       { key: 'matchingRate', header: 'Matching Rate (%)', width: 18 },
       { key: 'poorHouseholds', header: 'Poor Households', width: 18 },
       { key: 'poorRate', header: 'Poverty Rate (%)', width: 18 },
       { key: 'fourPsHouseholds', header: '4Ps Beneficiaries (HH)', width: 22 },
       { key: 'no4psPoorHouseholds', header: '4Ps Gap (Poor No 4Ps)', width: 22 },
-      { key: 'outOfSchoolYouthCount', header: 'Out-of-School Youth (OSY)', width: 25 },
-      { key: 'seniorCitizensCount', header: 'Senior Citizens (60+)', width: 22 },
-      { key: 'pwdCount', header: 'Persons with Disability (PWD)', width: 26 },
-      { key: 'soloParentCount', header: 'Solo Parents', width: 16 },
-      { key: 'fisherfolkCount', header: 'Fisherfolk', width: 16 },
-      { key: 'farmerCount', header: 'Farmers', width: 16 },
+    ];
+
+    pushSddCols(baseCols, 'osy', 'Out-of-School Youth (OSY)');
+    pushSddCols(baseCols, 'senior', 'Senior Citizens (60+)');
+    pushSddCols(baseCols, 'pwd', 'Persons with Disability (PWD)');
+    pushSddCols(baseCols, 'solo', 'Solo Parents');
+    pushSddCols(baseCols, 'fish', 'Fisherfolk');
+    pushSddCols(baseCols, 'farm', 'Farmers');
+    pushSddCols(baseCols, 'unemp', 'Unemployed');
+
+    baseCols.push(
       { key: 'foodInsecureHouseholds', header: 'Food Insecure (HH)', width: 20 },
       { key: 'unimprovedWaterHouseholds', header: 'Unimproved Water (HH)', width: 22 },
       { key: 'makeshiftHousingHouseholds', header: 'Light/Salvaged Housing (HH)', width: 25 },
       { key: 'noElectricityHouseholds', header: 'No Electricity (HH)', width: 20 },
       { key: 'noInternetHouseholds', header: 'No Home Internet (HH)', width: 22 },
       { key: 'disasterShockHouseholds', header: 'Climate/Disaster Shock (HH)', width: 25 },
-    ];
+    );
 
     for (const ind of activeIndicators) {
-      const dynKey = `ind_${ind.id}`;
-      if (!baseCols.some((c) => c.key === dynKey)) {
-        baseCols.push({
-          key: dynKey,
-          header: `[Filter] ${ind.shortLabel}`,
-          width: 24,
-        });
+      if (ind.level === 'MEMBER') {
+        const dynPrefix = `ind_${ind.id}`;
+        if (!baseCols.some((c) => c.key === `${dynPrefix}_total`)) {
+          pushSddCols(baseCols, dynPrefix, `[Filter] ${ind.shortLabel}`);
+        }
+      } else {
+        const dynKey = `ind_${ind.id}`;
+        if (!baseCols.some((c) => c.key === dynKey)) {
+          baseCols.push({
+            key: dynKey,
+            header: `[Filter] ${ind.shortLabel} (HH)`,
+            width: 24,
+          });
+        }
       }
     }
 
-    const brgyRows = data.barangayRows ?? [];
+    const assignSddFields = (
+      rec: Record<string, string | number>,
+      prefix: string,
+      sdd: SexDisaggregatedCount,
+    ) => {
+      rec[`${prefix}_total`] = sdd.total;
+      rec[`${prefix}_male`] = sdd.male;
+      rec[`${prefix}_female`] = sdd.female;
+      if (showUnspecified) {
+        rec[`${prefix}_unspec`] = sdd.unspecified;
+      }
+    };
+
     const rows: Array<Record<string, string | number>> = brgyRows.map((r) => {
+      const popSdd =
+        r.memberSdd?.population ??
+        createSddCount(
+          r.totalMales,
+          r.totalFemales,
+          r.totalUnspecifiedSex ?? Math.max(0, r.totalPopulation - r.totalMales - r.totalFemales),
+        );
+      const sexRatioVal = r.sexRatio ?? computeSexRatio(popSdd.male, popSdd.female);
+
       const rec: Record<string, string | number> = {
         barangayGeoCode: r.barangayGeoCode,
         barangayName: r.barangayName,
         totalHouseholds: r.totalHouseholds,
-        totalPopulation: r.totalPopulation,
+        totalPopulation: popSdd.total,
+        totalMales: popSdd.male,
+        totalFemales: popSdd.female,
+        ...(showUnspecified ? { totalUnspecifiedSex: popSdd.unspecified } : {}),
+        sexRatio: sexRatioVal !== null ? sexRatioVal : 'N/A',
         matchingHouseholds: r.matchingHouseholds,
         matchingRate: r.matchingRate,
         poorHouseholds: r.poorHouseholds,
         poorRate: r.poorRate,
         fourPsHouseholds: r.fourPsHouseholds,
         no4psPoorHouseholds: r.no4psPoorHouseholds,
-        outOfSchoolYouthCount: r.outOfSchoolYouthCount,
-        seniorCitizensCount: r.seniorCitizensCount,
-        pwdCount: r.pwdCount,
-        soloParentCount: r.soloParentCount,
-        fisherfolkCount: r.fisherfolkCount,
-        farmerCount: r.farmerCount,
         foodInsecureHouseholds: r.foodInsecureHouseholds,
         unimprovedWaterHouseholds: r.unimprovedWaterHouseholds,
         makeshiftHousingHouseholds: r.makeshiftHousingHouseholds,
@@ -1710,8 +2429,24 @@ export function buildExportTabularRows(
         noInternetHouseholds: r.noInternetHouseholds,
         disasterShockHouseholds: r.disasterShockHouseholds,
       };
+
+      assignSddFields(rec, 'osy', getRowSddOrFallback(r, (s) => s.outOfSchoolYouth, r.outOfSchoolYouthCount));
+      assignSddFields(rec, 'senior', getRowSddOrFallback(r, (s) => s.seniorCitizens, r.seniorCitizensCount));
+      assignSddFields(rec, 'pwd', getRowSddOrFallback(r, (s) => s.pwd, r.pwdCount));
+      assignSddFields(rec, 'solo', getRowSddOrFallback(r, (s) => s.soloParents, r.soloParentCount));
+      assignSddFields(rec, 'fish', getRowSddOrFallback(r, (s) => s.fisherfolk, r.fisherfolkCount));
+      assignSddFields(rec, 'farm', getRowSddOrFallback(r, (s) => s.farmer, r.farmerCount));
+      assignSddFields(rec, 'unemp', getRowSddOrFallback(r, (s) => s.unemployed, r.unemployedCount));
+
       for (const ind of activeIndicators) {
-        rec[`ind_${ind.id}`] = r.indicatorCounts[ind.id] ?? 0;
+        if (ind.level === 'MEMBER') {
+          const indSdd =
+            r.memberSdd?.indicatorSdd[ind.id] ??
+            createSddCount(0, 0, r.indicatorCounts[ind.id] ?? 0);
+          assignSddFields(rec, `ind_${ind.id}`, indSdd);
+        } else {
+          rec[`ind_${ind.id}`] = r.indicatorCounts[ind.id] ?? 0;
+        }
       }
       return rec;
     });
@@ -1811,7 +2546,7 @@ export function buildExportTabularRows(
     { key: 'lastName', header: 'Last Name', width: 20 },
     { key: 'firstName', header: 'First Name', width: 20 },
     { key: 'middleName', header: 'Middle Name', width: 18 },
-    { key: 'sex', header: 'Sex', width: 10 },
+    { key: 'sex', header: 'Sex', width: 12 },
     { key: 'age', header: 'Age', width: 10 },
     { key: 'relationToHead', header: 'Relation to Head', width: 18 },
     { key: 'occupation', header: 'Livelihood / Occupation', width: 24 },
@@ -1861,6 +2596,8 @@ export function buildExportTabularRows(
 
 /**
  * Generates an official formatted LGU Excel (.xlsx) Buffer using ExcelJS.
+ * Includes RA 9710 (Magna Carta of Women) SDD compliance headers and a dedicated
+ * "SDD & Gender Parity Summary" worksheet for BARANGAY_SUMMARY and MEMBER_ROSTER reports.
  */
 export async function generateExcelReportBuffer(
   data: ReportPreviewResponse,
@@ -1880,6 +2617,7 @@ export async function generateExcelReportBuffer(
 
   const sheet = workbook.addWorksheet(sheetTitle);
   const { columns, rows } = buildExportTabularRows(data, query, role);
+  const activeSexFilter = query.sexFilter ?? 'ALL';
 
   const criteriaLabels =
     query.criteria.length > 0
@@ -1893,10 +2631,10 @@ export async function generateExcelReportBuffer(
     'REPUBLIC OF THE PHILIPPINES • PROVINCE OF DINAGAT ISLANDS • MUNICIPALITY OF SAN JOSE (PSGC 1608506)',
   ]);
   sheet.addRow([
-    `CBMS WEB-GIS SOCIO-ECONOMIC & SPATIAL ANALYTICS REPORT — ${sheetTitle.toUpperCase()} (${query.surveyYear})`,
+    `CBMS WEB-GIS SOCIO-ECONOMIC & SEX-DISAGGREGATED REPORT — ${sheetTitle.toUpperCase()} (${query.surveyYear})`,
   ]);
   sheet.addRow([
-    `Legal Compliance: RA 11315 (CBMS Act) & RA 10173 (Data Privacy Act of 2012) • Generated Role: ${role} • Barangay Scope: ${query.barangayGeoCode}`,
+    `Legal Compliance: RA 11315 (CBMS Act), RA 10173 (Data Privacy Act) & RA 9710 (Magna Carta of Women — SDD) • Role: ${role} • Barangay Scope: ${query.barangayGeoCode} • Sex Filter: ${activeSexFilter}`,
   ]);
   sheet.addRow([
     `Active CBMS Dimension Criteria (${query.matchMode.toUpperCase()}): ${criteriaLabels}${query.waiverOnly ? ' • [Form 3 Waiver Consented Only]' : ''}`,
@@ -1930,44 +2668,212 @@ export async function generateExcelReportBuffer(
   // Municipal Totals Footer Row for BARANGAY_SUMMARY
   if (query.reportType === 'BARANGAY_SUMMARY' && (data.barangayRows?.length ?? 0) > 0) {
     const brgyList = data.barangayRows!;
-    const sumField = (fn: (b: BarangayAggregatedReportRow) => number) =>
-      brgyList.reduce((acc, b) => acc + fn(b), 0);
+    const sumCol = (key: string) =>
+      rows.reduce((acc, r) => acc + (typeof r[key] === 'number' ? Number(r[key]) : 0), 0);
 
-    const totalHh = sumField((b) => b.totalHouseholds);
-    const totalMatch = sumField((b) => b.matchingHouseholds);
-    const totalPoor = sumField((b) => b.poorHouseholds);
+    const totalHh = sumCol('totalHouseholds');
+    const totalMatch = sumCol('matchingHouseholds');
+    const totalPoor = sumCol('poorHouseholds');
+    const totalMales = sumCol('totalMales');
+    const totalFemales = sumCol('totalFemales');
+    const munSexRatio = computeSexRatio(totalMales, totalFemales);
 
-    const footerObj: Record<string, string | number> = {
-      barangayGeoCode: '1608506',
-      barangayName: 'MUNICIPAL TOTAL (SAN JOSE)',
-      totalHouseholds: totalHh,
-      totalPopulation: sumField((b) => b.totalPopulation),
-      matchingHouseholds: totalMatch,
-      matchingRate: totalHh > 0 ? Number(((totalMatch / totalHh) * 100).toFixed(1)) : 0,
-      poorHouseholds: totalPoor,
-      poorRate: totalHh > 0 ? Number(((totalPoor / totalHh) * 100).toFixed(1)) : 0,
-      fourPsHouseholds: sumField((b) => b.fourPsHouseholds),
-      no4psPoorHouseholds: sumField((b) => b.no4psPoorHouseholds),
-      outOfSchoolYouthCount: sumField((b) => b.outOfSchoolYouthCount),
-      seniorCitizensCount: sumField((b) => b.seniorCitizensCount),
-      pwdCount: sumField((b) => b.pwdCount),
-      soloParentCount: sumField((b) => b.soloParentCount),
-      fisherfolkCount: sumField((b) => b.fisherfolkCount),
-      farmerCount: sumField((b) => b.farmerCount),
-      foodInsecureHouseholds: sumField((b) => b.foodInsecureHouseholds),
-      unimprovedWaterHouseholds: sumField((b) => b.unimprovedWaterHouseholds),
-      makeshiftHousingHouseholds: sumField((b) => b.makeshiftHousingHouseholds),
-      noElectricityHouseholds: sumField((b) => b.noElectricityHouseholds),
-      noInternetHouseholds: sumField((b) => b.noInternetHouseholds),
-      disasterShockHouseholds: sumField((b) => b.disasterShockHouseholds),
-    };
-
-    for (const c of query.criteria) {
-      footerObj[`ind_${c}`] = sumField((b) => b.indicatorCounts[c] ?? 0);
+    const footerObj: Record<string, string | number> = {};
+    for (const col of columns) {
+      if (col.key === 'barangayGeoCode') footerObj[col.key] = '1608506';
+      else if (col.key === 'barangayName') footerObj[col.key] = 'MUNICIPAL TOTAL (SAN JOSE)';
+      else if (col.key === 'matchingRate') {
+        footerObj[col.key] = totalHh > 0 ? Number(((totalMatch / totalHh) * 100).toFixed(1)) : 0;
+      } else if (col.key === 'poorRate') {
+        footerObj[col.key] = totalHh > 0 ? Number(((totalPoor / totalHh) * 100).toFixed(1)) : 0;
+      } else if (col.key === 'sexRatio') {
+        footerObj[col.key] = munSexRatio !== null ? munSexRatio : 'N/A';
+      } else {
+        footerObj[col.key] = sumCol(col.key);
+      }
     }
 
     const totalRow = sheet.addRow(columns.map((c) => footerObj[c.key] ?? ''));
     totalRow.font = { bold: true };
+
+    // Dedicated Worksheet 2: SDD & Gender Parity Summary (RA 9710 / PCW GAD Attachment)
+    const sddTotals = data.summary.sddTotals ?? buildBarangaySummarySddTotals(brgyList);
+    const showUnspec = sddTotals.hasUnspecifiedSex;
+    const sddSheet = workbook.addWorksheet('SDD & Gender Parity Summary');
+
+    sddSheet.addRow([
+      'MUNICIPALITY OF SAN JOSE, DINAGAT ISLANDS (PSGC 1608506) — SEX-DISAGGREGATED DATA (SDD) & GENDER PARITY SUMMARY',
+    ]);
+    sddSheet.addRow([
+      `Survey Year: ${query.surveyYear} • Barangay Scope: ${query.barangayGeoCode} • Legal Basis: RA 9710 (Magna Carta of Women) & RA 11315 (CBMS Act)`,
+    ]);
+    sddSheet.addRow([]);
+    sddSheet.getRow(1).font = { bold: true, size: 11 };
+    sddSheet.getRow(2).font = { italic: true, size: 10 };
+
+    const styleSubHeader = (row: ExcelJS.Row) => {
+      row.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      row.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FF0F172A' },
+      };
+    };
+
+    // Section A: Age-Sex Population Structure
+    const secATitle = sddSheet.addRow(['SECTION A: AGE-SEX POPULATION STRUCTURE (MEMBER-LEVEL, SECTION A)']);
+    secATitle.font = { bold: true, size: 10 };
+    const ageHeaders = [
+      'Age Cohort',
+      'Male',
+      'Female',
+      ...(showUnspec ? ['Unspecified'] : []),
+      'Total',
+      '% Male',
+      '% Female',
+      'Sex Ratio (M/100F)',
+    ];
+    styleSubHeader(sddSheet.addRow(ageHeaders));
+
+    const ageCohorts = sddTotals.ageCohorts ?? createEmptyAgeCohorts();
+    for (const cohort of AGE_SEX_COHORTS) {
+      const c = ageCohorts[cohort.id];
+      const sr = computeSexRatio(c.male, c.female);
+      sddSheet.addRow([
+        cohort.label,
+        c.male,
+        c.female,
+        ...(showUnspec ? [c.unspecified] : []),
+        c.total,
+        computeSexSharePct(c.male, c.total),
+        computeSexSharePct(c.female, c.total),
+        sr !== null ? sr : 'N/A',
+      ]);
+    }
+    const popSr = computeSexRatio(sddTotals.population.male, sddTotals.population.female);
+    const popRow = sddSheet.addRow([
+      'TOTAL POPULATION',
+      sddTotals.population.male,
+      sddTotals.population.female,
+      ...(showUnspec ? [sddTotals.population.unspecified] : []),
+      sddTotals.population.total,
+      computeSexSharePct(sddTotals.population.male, sddTotals.population.total),
+      computeSexSharePct(sddTotals.population.female, sddTotals.population.total),
+      popSr !== null ? popSr : 'N/A',
+    ]);
+    popRow.font = { bold: true };
+    sddSheet.addRow([]);
+
+    // Section B: Sectoral Sex-Disaggregated Parity Matrix
+    const secBTitle = sddSheet.addRow([
+      'SECTION B: SECTORAL SEX-DISAGGREGATED INDICATORS & GENDER PARITY INDEX (SECTIONS A–E)',
+    ]);
+    secBTitle.font = { bold: true, size: 10 };
+    const sectorHeaders = [
+      'CBMS Member Indicator',
+      'Male',
+      'Female',
+      ...(showUnspec ? ['Unspecified'] : []),
+      'Total',
+      '% Female',
+      'Sex Ratio (M/100F)',
+      'GPI (F/M)',
+    ];
+    styleSubHeader(sddSheet.addRow(sectorHeaders));
+
+    const sectorRows: Array<{ label: string; sdd: SexDisaggregatedCount }> = [
+      { label: 'Out-of-School Youth (Age 6–24)', sdd: sddTotals.outOfSchoolYouth },
+      { label: 'Non-Literate Members (Age 10+)', sdd: sumSddCounts(brgyList.map((b) => b.memberSdd?.nonLiterate)) },
+      { label: 'TVET Graduates / Trainees', sdd: sumSddCounts(brgyList.map((b) => b.memberSdd?.tvet)) },
+      { label: 'Senior Citizens (Age 60+)', sdd: sddTotals.seniorCitizens },
+      { label: 'Persons with Disability (PWD)', sdd: sddTotals.pwd },
+      { label: 'Solo Parents (RA 11861)', sdd: sddTotals.soloParents },
+      {
+        label: 'Pregnant or Lactating Mothers',
+        sdd: sumSddCounts(brgyList.map((b) => b.memberSdd?.pregnantOrLactating)),
+      },
+      { label: 'Fisherfolk (Section E18)', sdd: sddTotals.fisherfolk },
+      { label: 'Farmers (Section E17)', sdd: sddTotals.farmer },
+      { label: 'Unemployed Members (Section E)', sdd: sddTotals.unemployed },
+      {
+        label: 'Underemployed Members (Section E)',
+        sdd: sumSddCounts(brgyList.map((b) => b.memberSdd?.underemployed)),
+      },
+      {
+        label: 'Overseas Filipino Workers (Section C02)',
+        sdd: sumSddCounts(brgyList.map((b) => b.memberSdd?.ofw)),
+      },
+    ];
+
+    for (const item of sectorRows) {
+      const sr = computeSexRatio(item.sdd.male, item.sdd.female);
+      const gpi = computeGenderParityIndex(item.sdd.male, item.sdd.female);
+      sddSheet.addRow([
+        item.label,
+        item.sdd.male,
+        item.sdd.female,
+        ...(showUnspec ? [item.sdd.unspecified] : []),
+        item.sdd.total,
+        computeSexSharePct(item.sdd.female, item.sdd.total),
+        sr !== null ? sr : 'N/A',
+        gpi !== null ? gpi : 'N/A',
+      ]);
+    }
+
+    sddSheet.getColumn(1).width = 38;
+    for (let colIdx = 2; colIdx <= sectorHeaders.length; colIdx++) {
+      sddSheet.getColumn(colIdx).width = 18;
+    }
+  } else if (query.reportType === 'MEMBER_ROSTER' && data.summary.sddTotals) {
+    const sddTotals = data.summary.sddTotals;
+    const showUnspec = sddTotals.hasUnspecifiedSex;
+    const sddSheet = workbook.addWorksheet('SDD & Gender Parity Summary');
+    sddSheet.addRow([
+      `MEMBER ROSTER SEX-DISAGGREGATED SUMMARY (${query.surveyYear}) — RA 9710 SDD COMPLIANT`,
+    ]);
+    sddSheet.getRow(1).font = { bold: true, size: 11 };
+    const headers = [
+      'Indicator',
+      'Male',
+      'Female',
+      ...(showUnspec ? ['Unspecified'] : []),
+      'Total',
+      '% Female',
+      'Sex Ratio (M/100F)',
+      'GPI (F/M)',
+    ];
+    const hRow = sddSheet.addRow(headers);
+    hRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    hRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+
+    const items: Array<{ label: string; sdd: SexDisaggregatedCount }> = [
+      { label: 'Total Matching Members', sdd: sddTotals.population },
+      { label: 'Out-of-School Youth (OSY)', sdd: sddTotals.outOfSchoolYouth },
+      { label: 'Senior Citizens (60+)', sdd: sddTotals.seniorCitizens },
+      { label: 'Persons with Disability (PWD)', sdd: sddTotals.pwd },
+      { label: 'Solo Parents', sdd: sddTotals.soloParents },
+      { label: 'Fisherfolk', sdd: sddTotals.fisherfolk },
+      { label: 'Farmers', sdd: sddTotals.farmer },
+      { label: 'Unemployed', sdd: sddTotals.unemployed },
+    ];
+    for (const item of items) {
+      const sr = computeSexRatio(item.sdd.male, item.sdd.female);
+      const gpi = computeGenderParityIndex(item.sdd.male, item.sdd.female);
+      sddSheet.addRow([
+        item.label,
+        item.sdd.male,
+        item.sdd.female,
+        ...(showUnspec ? [item.sdd.unspecified] : []),
+        item.sdd.total,
+        computeSexSharePct(item.sdd.female, item.sdd.total),
+        sr !== null ? sr : 'N/A',
+        gpi !== null ? gpi : 'N/A',
+      ]);
+    }
+    sddSheet.getColumn(1).width = 32;
+    for (let colIdx = 2; colIdx <= headers.length; colIdx++) {
+      sddSheet.getColumn(colIdx).width = 18;
+    }
   }
 
   const arrayBuffer = await workbook.xlsx.writeBuffer();

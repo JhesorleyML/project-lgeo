@@ -1,24 +1,54 @@
 import {
+  AGE_SEX_COHORTS,
   HEADLINE_CHOROPLETH_METRICS,
   LANDMARK_SECTORS,
+  computeGenderParityIndex,
+  computeSexRatio,
+  computeSexSharePct,
+  createSddCount,
+  sumAgeCohorts,
+  sumSddCounts,
+  type AgeSexCohortId,
   type BarangayAggregatedReportRow,
+  type BarangayMemberSddBreakdown,
   type HeadlineChoroplethMetricId,
+  type SexDisaggregatedCount,
   type VulnerabilityCriterionId,
 } from "@cbms/shared";
 
 export type DashboardTabId =
   | "poverty_mpi"
+  | "gender_sdd"
   | "education_livelihood"
   | "social_protection_wash"
   | "gis_infrastructure";
 
 export type DashboardUnitMode = "rate" | "count";
 
+export type DashboardSddMode = "combined" | "sdd_split";
+
+export type SddMemberIndicatorKey =
+  | "outOfSchoolYouth"
+  | "nonLiterate"
+  | "tvet"
+  | "fisherfolk"
+  | "farmer"
+  | "unemployed"
+  | "underemployed"
+  | "ofw"
+  | "seniorCitizens"
+  | "pwd"
+  | "soloParents";
+
 export interface DashboardChoroplethRow {
   barangayGeoCode: string;
   barangayName: string;
   totalHouseholds: number;
   totalPopulation: number;
+  totalMales: number;
+  totalFemales: number;
+  totalUnspecifiedSex: number;
+  sexRatio: number | null;
   poorHouseholds: number;
   poor_rate: number;
   near_poor_5_rate: number;
@@ -29,6 +59,55 @@ export interface DashboardChoroplethRow {
   electricity_rate: number;
   internet_rate: number;
   beneficiary_4ps_rate: number;
+}
+
+export interface AgeSexPyramidDatum {
+  cohortId: AgeSexCohortId;
+  label: string;
+  shortLabel: string;
+  maleNegative: number;
+  maleValue: number;
+  femaleValue: number;
+  maleCount: number;
+  femaleCount: number;
+  unspecifiedCount: number;
+  totalCount: number;
+  malePct: number;
+  femalePct: number;
+  sexRatio: number | null;
+}
+
+export interface SectoralSddParityDatum {
+  id: string;
+  label: string;
+  sectionRef: string;
+  maleValue: number;
+  femaleValue: number;
+  unspecifiedValue: number;
+  maleCount: number;
+  femaleCount: number;
+  unspecifiedCount: number;
+  totalCount: number;
+  maleSharePct: number;
+  femaleSharePct: number;
+  sexRatio: number | null;
+  gpi: number | null;
+}
+
+export interface BarangaySddIndicatorBarDatum {
+  barangayGeoCode: string;
+  barangayName: string;
+  maleValue: number;
+  femaleValue: number;
+  unspecifiedValue: number;
+  maleCount: number;
+  femaleCount: number;
+  unspecifiedCount: number;
+  totalCount: number;
+  maleSharePct: number;
+  femaleSharePct: number;
+  sexRatio: number | null;
+  gpi: number | null;
 }
 
 export interface MpiRadarDatum {
@@ -59,6 +138,10 @@ export interface EducationChartDatum {
   nonLiterateCount: number;
   tvetCount: number;
   attendingCount: number;
+  osySdd?: SexDisaggregatedCount;
+  nonLiterateSdd?: SexDisaggregatedCount;
+  tvetSdd?: SexDisaggregatedCount;
+  attendingSdd?: SexDisaggregatedCount;
 }
 
 export interface LivelihoodChartDatum {
@@ -74,6 +157,11 @@ export interface LivelihoodChartDatum {
   unemployedCount: number;
   underemployedCount: number;
   ofwCount: number;
+  fisherfolkSdd?: SexDisaggregatedCount;
+  farmerSdd?: SexDisaggregatedCount;
+  unemployedSdd?: SexDisaggregatedCount;
+  underemployedSdd?: SexDisaggregatedCount;
+  ofwSdd?: SexDisaggregatedCount;
 }
 
 export interface FourPsGapChartDatum {
@@ -90,11 +178,16 @@ export interface VulnerableSectorBarDatum {
   id: string;
   label: string;
   sectionRef: string;
+  level: "MEMBER" | "HOUSEHOLD";
   value: number;
   count: number;
   rate: number;
   color: string;
   mapCriterion?: VulnerabilityCriterionId;
+  sdd?: SexDisaggregatedCount;
+  maleValue?: number;
+  femaleValue?: number;
+  unspecifiedValue?: number;
 }
 
 export interface YoYMetricComparisonDatum {
@@ -124,11 +217,29 @@ export function parseChoroplethFeatures(
 ): DashboardChoroplethRow[] {
   return rawFeatures.map((f) => {
     const p = f.properties ?? {};
+    const totalPopulation = Number(p.totalPopulation ?? 0);
+    const totalMales = Number(p.totalMales ?? 0);
+    const totalFemales = Number(p.totalFemales ?? 0);
+    const totalUnspecifiedSex =
+      p.totalUnspecifiedSex !== undefined
+        ? Number(p.totalUnspecifiedSex)
+        : totalMales > 0 || totalFemales > 0
+          ? Math.max(0, totalPopulation - totalMales - totalFemales)
+          : 0;
+    const sexRatio =
+      p.sexRatio !== undefined && p.sexRatio !== null
+        ? Number(p.sexRatio)
+        : computeSexRatio(totalMales, totalFemales);
+
     return {
       barangayGeoCode: String(p.barangayGeoCode ?? ""),
       barangayName: String(p.barangayName ?? ""),
       totalHouseholds: Number(p.totalHouseholds ?? 0),
-      totalPopulation: Number(p.totalPopulation ?? 0),
+      totalPopulation,
+      totalMales,
+      totalFemales,
+      totalUnspecifiedSex,
+      sexRatio,
       poorHouseholds: Number(p.poorHouseholds ?? 0),
       poor_rate: Number(p.poor_rate ?? 0),
       near_poor_5_rate: Number(p.near_poor_5_rate ?? 0),
@@ -319,7 +430,224 @@ export function buildGraduatedPovertyCurveData(
 }
 
 /**
- * Builds Tab 2 Left Chart: Education, Out-of-School Youth (OSY), Basic Literacy Gap & TVET (Sections A & D)
+ * Builds Tab 2 Left Chart: Age-Sex Population Pyramid (RA 9710 / PSA Demographic Standard).
+ * Ordered top-to-bottom from 60+ down to 0-4, with maleNegative negated for diverging bars.
+ */
+export function buildAgeSexPyramidData(
+  reportRows: readonly BarangayAggregatedReportRow[],
+  selectedBarangayCode: string,
+  unitMode: DashboardUnitMode,
+): AgeSexPyramidDatum[] {
+  const scopeRows =
+    selectedBarangayCode !== "ALL"
+      ? reportRows.filter((r) => r.barangayGeoCode === selectedBarangayCode)
+      : reportRows;
+
+  const cohorts = sumAgeCohorts(scopeRows.map((r) => r.memberSdd?.ageCohorts));
+  const totalPop = sumSddCounts(
+    scopeRows.map(
+      (r) =>
+        r.memberSdd?.population ??
+        createSddCount(
+          r.totalMales,
+          r.totalFemales,
+          r.totalUnspecifiedSex ??
+            Math.max(0, r.totalPopulation - r.totalMales - r.totalFemales),
+        ),
+    ),
+  ).total;
+
+  // Demographic pyramid renders oldest bracket (60+) at the top and youngest (0-4) at the bottom
+  return [...AGE_SEX_COHORTS].reverse().map((cohort) => {
+    const c = cohorts[cohort.id];
+    const malePct = computeSexSharePct(c.male, totalPop);
+    const femalePct = computeSexSharePct(c.female, totalPop);
+    const maleValue = unitMode === "rate" ? malePct : c.male;
+    const femaleValue = unitMode === "rate" ? femalePct : c.female;
+
+    return {
+      cohortId: cohort.id,
+      label: cohort.label,
+      shortLabel: cohort.shortLabel,
+      maleNegative: -maleValue,
+      maleValue,
+      femaleValue,
+      maleCount: c.male,
+      femaleCount: c.female,
+      unspecifiedCount: c.unspecified,
+      totalCount: c.total,
+      malePct,
+      femalePct,
+      sexRatio: computeSexRatio(c.male, c.female),
+    };
+  });
+}
+
+/**
+ * Builds Tab 2 Right Chart: Sectoral Sex-Disaggregated Distribution & Gender Parity Index (GPI)
+ * across all core member-level CBMS indicators (Sections A-E).
+ */
+export function buildSectoralSddParityData(
+  reportRows: readonly BarangayAggregatedReportRow[],
+  selectedBarangayCode: string,
+  unitMode: DashboardUnitMode,
+): SectoralSddParityDatum[] {
+  const scopeRows =
+    selectedBarangayCode !== "ALL"
+      ? reportRows.filter((r) => r.barangayGeoCode === selectedBarangayCode)
+      : reportRows;
+
+  const specs: ReadonlyArray<{
+    id: string;
+    label: string;
+    sectionRef: string;
+    getter: (sdd: BarangayMemberSddBreakdown) => SexDisaggregatedCount;
+  }> = [
+    {
+      id: "senior_citizen",
+      label: "Senior Citizens (60+)",
+      sectionRef: "Sec A",
+      getter: (s) => s.seniorCitizens,
+    },
+    {
+      id: "fisherfolk",
+      label: "Fisherfolk",
+      sectionRef: "Sec E18",
+      getter: (s) => s.fisherfolk,
+    },
+    {
+      id: "farmer",
+      label: "Farmers",
+      sectionRef: "Sec E17",
+      getter: (s) => s.farmer,
+    },
+    {
+      id: "out_of_school_youth",
+      label: "Out-of-School Youth",
+      sectionRef: "Sec D",
+      getter: (s) => s.outOfSchoolYouth,
+    },
+    {
+      id: "underemployed",
+      label: "Underemployed",
+      sectionRef: "Sec E",
+      getter: (s) => s.underemployed,
+    },
+    {
+      id: "tvet",
+      label: "TVET / TESDA",
+      sectionRef: "Sec D",
+      getter: (s) => s.tvet,
+    },
+    {
+      id: "unemployed",
+      label: "Unemployed",
+      sectionRef: "Sec E",
+      getter: (s) => s.unemployed,
+    },
+    {
+      id: "solo_parent",
+      label: "Solo Parents",
+      sectionRef: "Sec B",
+      getter: (s) => s.soloParents,
+    },
+    {
+      id: "pwd",
+      label: "Persons w/ Disability",
+      sectionRef: "Sec B",
+      getter: (s) => s.pwd,
+    },
+    {
+      id: "ofw",
+      label: "OFW Members",
+      sectionRef: "Sec C",
+      getter: (s) => s.ofw,
+    },
+    {
+      id: "non_literate",
+      label: "Non-Literate (10+)",
+      sectionRef: "Sec A",
+      getter: (s) => s.nonLiterate,
+    },
+  ];
+
+  return specs.map((spec) => {
+    const sdd = sumSddCounts(
+      scopeRows.map((r) => (r.memberSdd ? spec.getter(r.memberSdd) : undefined)),
+    );
+    const maleSharePct = computeSexSharePct(sdd.male, sdd.total);
+    const femaleSharePct = computeSexSharePct(sdd.female, sdd.total);
+    const unspecSharePct = computeSexSharePct(sdd.unspecified, sdd.total);
+
+    return {
+      id: spec.id,
+      label: spec.label,
+      sectionRef: spec.sectionRef,
+      maleValue: unitMode === "rate" ? maleSharePct : sdd.male,
+      femaleValue: unitMode === "rate" ? femaleSharePct : sdd.female,
+      unspecifiedValue: unitMode === "rate" ? unspecSharePct : sdd.unspecified,
+      maleCount: sdd.male,
+      femaleCount: sdd.female,
+      unspecifiedCount: sdd.unspecified,
+      totalCount: sdd.total,
+      maleSharePct,
+      femaleSharePct,
+      sexRatio: computeSexRatio(sdd.male, sdd.female),
+      gpi: computeGenderParityIndex(sdd.male, sdd.female),
+    };
+  });
+}
+
+/**
+ * Builds Barangay-level stacked Male vs. Female horizontal bars for a single member-level indicator
+ * (used when SDD Display Mode = 'sdd_split' on Education & Livelihood charts).
+ * In '% Rate' mode, normalizes against Barangay Total Population so Male% + Female% = Indicator Population %.
+ */
+export function buildBarangaySddIndicatorBars(
+  reportRows: readonly BarangayAggregatedReportRow[],
+  indicatorKey: SddMemberIndicatorKey,
+  unitMode: DashboardUnitMode,
+): BarangaySddIndicatorBarDatum[] {
+  return reportRows
+    .map((r) => {
+      const sdd = r.memberSdd?.[indicatorKey] ?? createSddCount(0, 0, 0);
+      const pop = r.memberSdd?.population.total || r.totalPopulation || 0;
+      const maleValue =
+        unitMode === "rate" ? computeSexSharePct(sdd.male, pop) : sdd.male;
+      const femaleValue =
+        unitMode === "rate" ? computeSexSharePct(sdd.female, pop) : sdd.female;
+      const unspecifiedValue =
+        unitMode === "rate"
+          ? computeSexSharePct(sdd.unspecified, pop)
+          : sdd.unspecified;
+
+      return {
+        barangayGeoCode: r.barangayGeoCode,
+        barangayName: r.barangayName,
+        maleValue,
+        femaleValue,
+        unspecifiedValue,
+        maleCount: sdd.male,
+        femaleCount: sdd.female,
+        unspecifiedCount: sdd.unspecified,
+        totalCount: sdd.total,
+        maleSharePct: computeSexSharePct(sdd.male, sdd.total),
+        femaleSharePct: computeSexSharePct(sdd.female, sdd.total),
+        sexRatio: computeSexRatio(sdd.male, sdd.female),
+        gpi: computeGenderParityIndex(sdd.male, sdd.female),
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.maleValue +
+        b.femaleValue +
+        b.unspecifiedValue -
+        (a.maleValue + a.femaleValue + a.unspecifiedValue),
+    );
+}
+
+/**
+ * Builds Tab 3 Left Chart: Education, Out-of-School Youth (OSY), Basic Literacy Gap & TVET (Sections A & D)
  */
 export function buildEducationChartData(
   reportRows: readonly BarangayAggregatedReportRow[],
@@ -349,13 +677,17 @@ export function buildEducationChartData(
         nonLiterateCount: nonLitCount,
         tvetCount,
         attendingCount,
+        osySdd: r.memberSdd?.outOfSchoolYouth,
+        nonLiterateSdd: r.memberSdd?.nonLiterate,
+        tvetSdd: r.memberSdd?.tvet,
+        attendingSdd: r.memberSdd?.attendingSchool,
       };
     })
     .sort((a, b) => b.osyValue - a.osyValue);
 }
 
 /**
- * Builds Tab 2 Right Chart: Employment, Livelihood (Fisherfolk vs. Farmers) & Labor Force (Sections C & E)
+ * Builds Tab 3 Right Chart: Employment, Livelihood (Fisherfolk vs. Farmers) & Labor Force (Sections C & E)
  */
 export function buildLivelihoodChartData(
   reportRows: readonly BarangayAggregatedReportRow[],
@@ -389,6 +721,11 @@ export function buildLivelihoodChartData(
         unemployedCount,
         underemployedCount,
         ofwCount,
+        fisherfolkSdd: r.memberSdd?.fisherfolk,
+        farmerSdd: r.memberSdd?.farmer,
+        unemployedSdd: r.memberSdd?.unemployed,
+        underemployedSdd: r.memberSdd?.underemployed,
+        ofwSdd: r.memberSdd?.ofw,
       };
     })
     .sort(
@@ -444,12 +781,15 @@ export function buildVulnerableSectorBars(
       ? reportRows.filter((r) => r.barangayGeoCode === selectedBarangayCode)
       : reportRows;
   const totalHh = scopeRows.reduce((s, r) => s + r.totalHouseholds, 0);
+  const totalPop = scopeRows.reduce((s, r) => s + r.totalPopulation, 0);
 
   const items: Array<{
     id: string;
     label: string;
     sectionRef: string;
+    level: "MEMBER" | "HOUSEHOLD";
     getter: (r: BarangayAggregatedReportRow) => number;
+    sddGetter?: (r: BarangayAggregatedReportRow) => SexDisaggregatedCount | undefined;
     color: string;
     mapCriterion?: VulnerabilityCriterionId;
   }> = [
@@ -457,7 +797,9 @@ export function buildVulnerableSectorBars(
       id: "senior_citizen",
       label: "Senior Citizens (Age ≥ 60)",
       sectionRef: "Sec A (a05_age >= 60)",
+      level: "MEMBER",
       getter: (r) => r.householdsWithSenior ?? r.seniorCitizensCount,
+      sddGetter: (r) => r.memberSdd?.seniorCitizens,
       color: "#f59e0b",
       mapCriterion: "senior_citizen",
     },
@@ -465,15 +807,19 @@ export function buildVulnerableSectorBars(
       id: "pwd",
       label: "Persons with Disability (PWD)",
       sectionRef: "Sec B (b10_pwd = 1)",
+      level: "MEMBER",
       getter: (r) => r.householdsWithPwd ?? r.pwdCount,
+      sddGetter: (r) => r.memberSdd?.pwd,
       color: "#a855f7",
       mapCriterion: "pwd",
     },
     {
       id: "solo_parent",
-      label: "Solo Parent Households",
+      label: "Solo Parents (RA 11861)",
       sectionRef: "Sec B (b05_solo_parent = 1)",
+      level: "MEMBER",
       getter: (r) => r.soloParentCount,
+      sddGetter: (r) => r.memberSdd?.soloParents,
       color: "#ec4899",
       mapCriterion: "solo_parent",
     },
@@ -481,6 +827,7 @@ export function buildVulnerableSectorBars(
       id: "food_insecure",
       label: "Food Insecure / Hunger (FIES)",
       sectionRef: "Sec G (g04/g06/g07 = 1)",
+      level: "HOUSEHOLD",
       getter: (r) => r.foodInsecureHouseholds,
       color: "#f43f5e",
       mapCriterion: "food_insecure",
@@ -489,6 +836,7 @@ export function buildVulnerableSectorBars(
       id: "unimproved_water",
       label: "Unimproved Drinking Water",
       sectionRef: "Sec N (n03_service_level > 1)",
+      level: "HOUSEHOLD",
       getter: (r) => r.unimprovedWaterHouseholds,
       color: "#06b6d4",
       mapCriterion: "unimproved_water",
@@ -497,6 +845,7 @@ export function buildVulnerableSectorBars(
       id: "unimproved_sanitation",
       label: "Unsanitary Toilet Facility",
       sectionRef: "Sec N (n10_sanitation > 2)",
+      level: "HOUSEHOLD",
       getter: (r) => r.unimprovedSanitationHouseholds,
       color: "#14b8a6",
     },
@@ -504,6 +853,7 @@ export function buildVulnerableSectorBars(
       id: "makeshift_housing",
       label: "Light / Salvaged Housing",
       sectionRef: "Sec O (o03_roof/o04_walls >= 3)",
+      level: "HOUSEHOLD",
       getter: (r) => r.makeshiftHousingHouseholds,
       color: "#f97316",
       mapCriterion: "makeshift_housing",
@@ -512,6 +862,7 @@ export function buildVulnerableSectorBars(
       id: "disaster_shock",
       label: "Typhoon / Flood Shock",
       sectionRef: "Sec J (j01_a/j01_d/j01_e = 1)",
+      level: "HOUSEHOLD",
       getter: (r) => r.disasterShockHouseholds,
       color: "#eab308",
       mapCriterion: "disaster_shock",
@@ -521,15 +872,41 @@ export function buildVulnerableSectorBars(
   return items.map((item) => {
     const count = scopeRows.reduce((s, r) => s + item.getter(r), 0);
     const rate = toPct(count, totalHh);
+    const sdd =
+      item.level === "MEMBER" && item.sddGetter
+        ? sumSddCounts(scopeRows.map((r) => item.sddGetter!(r)))
+        : undefined;
+    const hasSdd = Boolean(sdd && sdd.total > 0);
+    const maleValue = hasSdd
+      ? unitMode === "rate"
+        ? computeSexSharePct(sdd!.male, totalPop)
+        : sdd!.male
+      : undefined;
+    const femaleValue = hasSdd
+      ? unitMode === "rate"
+        ? computeSexSharePct(sdd!.female, totalPop)
+        : sdd!.female
+      : undefined;
+    const unspecifiedValue = hasSdd
+      ? unitMode === "rate"
+        ? computeSexSharePct(sdd!.unspecified, totalPop)
+        : sdd!.unspecified
+      : undefined;
+
     return {
       id: item.id,
       label: item.label,
       sectionRef: item.sectionRef,
+      level: item.level,
       value: unitMode === "rate" ? rate : count,
       count,
       rate,
       color: item.color,
       mapCriterion: item.mapCriterion,
+      sdd: hasSdd ? sdd : undefined,
+      maleValue,
+      femaleValue,
+      unspecifiedValue,
     };
   });
 }
@@ -771,25 +1148,40 @@ export interface ExecutiveKpiSummary {
   multiFamilyRate: string;
   avgFamiliesPerHh: string;
   totalPopulation: number;
+  totalMales: number;
+  totalFemales: number;
+  totalUnspecifiedSex: number;
+  malePct: string;
+  femalePct: string;
+  sexRatio: number | null;
+  populationSdd: SexDisaggregatedCount;
   poorHouseholds: number;
   avgPoorRate: string;
   avgElecRate: string;
   avgNetRate: string;
   totalOsyHh: number;
   osyRate: string;
+  osySdd: SexDisaggregatedCount;
   totalNonLiterateHh: number;
   nonLiterateRate: string;
+  nonLiterateSdd: SexDisaggregatedCount;
   totalUnreachedPoor: number;
   totalFisherfolk: number;
   fisherfolkRate: string;
+  fisherfolkSdd: SexDisaggregatedCount;
   totalFarmer: number;
   farmerRate: string;
+  farmerSdd: SexDisaggregatedCount;
+  seniorSdd: SexDisaggregatedCount;
+  pwdSdd: SexDisaggregatedCount;
+  soloParentSdd: SexDisaggregatedCount;
 }
 
 /**
  * Computes scoped Executive Dashboard headline KPI counts and normalized rates
  * without double-counting overlapping member-derived household indicators
- * (e.g., households with both a Fisherfolk and a Farmer member).
+ * (e.g., households with both a Fisherfolk and a Farmer member), while surfacing
+ * RA 9710 Sex-Disaggregated Data (SDD) totals for member-level indicators.
  */
 export function buildExecutiveKpiSummary(
   scopeChoropleth: readonly DashboardChoroplethRow[],
@@ -825,6 +1217,27 @@ export function buildExecutiveKpiSummary(
     choroplethHouseholds > 0
       ? scopeChoropleth.reduce((s, r) => s + r.totalPopulation, 0)
       : scopeReport.reduce((s, r) => s + r.totalPopulation, 0);
+
+  const reportPopSdd = sumSddCounts(
+    scopeReport.map(
+      (r) =>
+        r.memberSdd?.population ??
+        createSddCount(
+          r.totalMales,
+          r.totalFemales,
+          r.totalUnspecifiedSex ??
+            Math.max(0, r.totalPopulation - r.totalMales - r.totalFemales),
+        ),
+    ),
+  );
+  const choroplethPopSdd = createSddCount(
+    scopeChoropleth.reduce((s, r) => s + r.totalMales, 0),
+    scopeChoropleth.reduce((s, r) => s + r.totalFemales, 0),
+    scopeChoropleth.reduce((s, r) => s + r.totalUnspecifiedSex, 0),
+  );
+  const populationSdd =
+    reportPopSdd.total > 0 ? reportPopSdd : choroplethPopSdd;
+
   const poorHouseholds =
     choroplethHouseholds > 0
       ? scopeChoropleth.reduce((s, r) => s + r.poorHouseholds, 0)
@@ -851,6 +1264,24 @@ export function buildExecutiveKpiSummary(
     0,
   );
 
+  const osySdd = sumSddCounts(
+    scopeReport.map((r) => r.memberSdd?.outOfSchoolYouth),
+  );
+  const nonLiterateSdd = sumSddCounts(
+    scopeReport.map((r) => r.memberSdd?.nonLiterate),
+  );
+  const fisherfolkSdd = sumSddCounts(
+    scopeReport.map((r) => r.memberSdd?.fisherfolk),
+  );
+  const farmerSdd = sumSddCounts(scopeReport.map((r) => r.memberSdd?.farmer));
+  const seniorSdd = sumSddCounts(
+    scopeReport.map((r) => r.memberSdd?.seniorCitizens),
+  );
+  const pwdSdd = sumSddCounts(scopeReport.map((r) => r.memberSdd?.pwd));
+  const soloParentSdd = sumSddCounts(
+    scopeReport.map((r) => r.memberSdd?.soloParents),
+  );
+
   const avgPoorRate = toPct(poorHouseholds, totalHouseholds);
   const avgElecRate =
     scopeChoropleth.length > 0
@@ -870,18 +1301,35 @@ export function buildExecutiveKpiSummary(
     multiFamilyRate: toPct(multiFamilyHouseholds, reportDenominator).toFixed(1),
     avgFamiliesPerHh,
     totalPopulation,
+    totalMales: populationSdd.male,
+    totalFemales: populationSdd.female,
+    totalUnspecifiedSex: populationSdd.unspecified,
+    malePct: computeSexSharePct(populationSdd.male, populationSdd.total).toFixed(1),
+    femalePct: computeSexSharePct(
+      populationSdd.female,
+      populationSdd.total,
+    ).toFixed(1),
+    sexRatio: computeSexRatio(populationSdd.male, populationSdd.female),
+    populationSdd,
     poorHouseholds,
     avgPoorRate: avgPoorRate.toFixed(1),
     avgElecRate: avgElecRate.toFixed(1),
     avgNetRate: avgNetRate.toFixed(1),
     totalOsyHh,
     osyRate: toPct(totalOsyHh, reportDenominator).toFixed(1),
+    osySdd,
     totalNonLiterateHh,
     nonLiterateRate: toPct(totalNonLiterateHh, reportDenominator).toFixed(1),
+    nonLiterateSdd,
     totalUnreachedPoor,
     totalFisherfolk,
     fisherfolkRate: toPct(totalFisherfolk, reportDenominator).toFixed(1),
+    fisherfolkSdd,
     totalFarmer,
     farmerRate: toPct(totalFarmer, reportDenominator).toFixed(1),
+    farmerSdd,
+    seniorSdd,
+    pwdSdd,
+    soloParentSdd,
   };
 }

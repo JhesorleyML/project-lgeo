@@ -6,6 +6,8 @@ import {
   REPORT_INDICATOR_MAP,
   canAccessMemberData,
   canExportReportType,
+  computeSexRatio,
+  createSddCount,
   hasFullDataAccess,
   type BarangayAggregatedReportRow,
   type CbmsReportDimensionId,
@@ -16,7 +18,10 @@ import {
   type ReportIndicatorId,
   type ReportPreviewResponse,
   type ReportTypeId,
+  type SexDisaggregatedCount,
+  type SexFilterMode,
 } from '@cbms/shared';
+import { SddInlineSplit } from '../components/dashboard/SddInlineSplit';
 import {
   AlertTriangle,
   Building2,
@@ -65,6 +70,22 @@ interface ReportPresetTemplate {
 }
 
 const REPORT_PRESET_TEMPLATES: readonly ReportPresetTemplate[] = [
+  {
+    id: 'gad_sdd_vulnerable',
+    label: 'GAD SDD Vulnerable Sectors (OSY, Seniors, PWD, Solo Parents)',
+    dimensionBadge: 'RA 9710 • SDD',
+    criteria: ['out_of_school_youth', 'senior_citizen', 'pwd', 'solo_parent'],
+    matchMode: 'any',
+    recommendedType: 'BARANGAY_SUMMARY',
+  },
+  {
+    id: 'gad_maternal_solo',
+    label: 'Maternal & Solo Parent Support (Pregnant/Lactating + Solo Parents)',
+    dimensionBadge: 'Sec B • GAD',
+    criteria: ['pregnant_or_lactating', 'solo_parent'],
+    matchMode: 'any',
+    recommendedType: 'BARANGAY_SUMMARY',
+  },
   {
     id: 'osy_education',
     label: 'Out-of-School Youth (OSY) Count & Roster',
@@ -149,6 +170,7 @@ export const ReportGeneratorPage: React.FC = () => {
     activeVulnerabilityCriteria.filter((id) => REPORT_INDICATOR_MAP.has(id)),
   );
   const [matchMode, setMatchMode] = useState<ReportCriteriaMatchMode>('any');
+  const [sexFilter, setSexFilter] = useState<SexFilterMode>('ALL');
   const [waiverOnly, setWaiverOnly] = useState<boolean>(false);
   const [searchKeyword, setSearchKeyword] = useState<string>('');
   const [indicatorSearch, setIndicatorSearch] = useState<string>('');
@@ -194,6 +216,9 @@ export const ReportGeneratorPage: React.FC = () => {
       params.set('criteria', selectedCriteria.join(','));
     }
     params.set('matchMode', matchMode);
+    if (sexFilter !== 'ALL') {
+      params.set('sexFilter', sexFilter);
+    }
     if (waiverOnly) {
       params.set('waiverOnly', 'true');
     }
@@ -208,6 +233,7 @@ export const ReportGeneratorPage: React.FC = () => {
     barangayGeoCode,
     selectedCriteria,
     matchMode,
+    sexFilter,
     waiverOnly,
     searchKeyword,
   ]);
@@ -311,12 +337,21 @@ export const ReportGeneratorPage: React.FC = () => {
   }, [activeDimensionTab, indicatorSearch]);
 
   const summary = previewQuery.data?.summary;
+  const sddTotals = summary?.sddTotals;
+  const showUnspecCol = Boolean(sddTotals?.hasUnspecifiedSex);
   const barangayRows: BarangayAggregatedReportRow[] =
     previewQuery.data?.barangayRows ?? [];
   const householdRows: HouseholdReportRosterRow[] =
     previewQuery.data?.householdRows ?? [];
   const memberRows: MemberReportRosterRow[] =
     previewQuery.data?.memberRows ?? [];
+
+  const getBrgySdd = (
+    row: BarangayAggregatedReportRow,
+    sdd: SexDisaggregatedCount | undefined,
+    fallbackTotal: number,
+  ): SexDisaggregatedCount =>
+    sdd ?? createSddCount(0, 0, Math.max(0, fallbackTotal));
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 pb-10">
@@ -326,8 +361,13 @@ export const ReportGeneratorPage: React.FC = () => {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="rounded bg-sky-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-sky-300">
-                RA 11315 & RA 10173 Report Engine
+                RA 11315 • RA 10173 • RA 9710 (SDD) Report Engine
               </span>
+              {sexFilter !== 'ALL' && (
+                <span className="rounded bg-pink-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-pink-300">
+                  Sex Filter: {sexFilter}
+                </span>
+              )}
               <span
                 className={`rounded px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
                   fullAccess
@@ -668,6 +708,44 @@ export const ReportGeneratorPage: React.FC = () => {
               </select>
             </div>
 
+            {/* Sex Disaggregation Filter (RA 9710 / Section A a03_sex) */}
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">
+                Sex Disaggregation Filter (<code className="font-mono text-[10px] text-pink-300">a03_sex</code>)
+              </label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'ALL', label: 'All Sexes' },
+                    { id: 'MALE', label: 'Male Only' },
+                    { id: 'FEMALE', label: 'Female Only' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSexFilter(opt.id)}
+                    className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition ${
+                      sexFilter === opt.id
+                        ? opt.id === 'FEMALE'
+                          ? 'border-pink-500/60 bg-pink-500/20 text-white'
+                          : opt.id === 'MALE'
+                            ? 'border-sky-500/60 bg-sky-500/20 text-white'
+                            : 'border-indigo-500/60 bg-indigo-500/20 text-white'
+                        : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1 text-[10px] text-slate-500">
+                Applies to Member Rosters, Household member semijoins, and active
+                member-level criteria. Exports include Male/Female breakdowns + an
+                Excel SDD &amp; Gender Parity sheet.
+              </p>
+            </div>
+
             {/* Multi-Criteria Match Logic (AND vs OR) */}
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">
@@ -941,7 +1019,21 @@ export const ReportGeneratorPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Step 4: Live Summary KPI Cards for Current Filter Selection */}
+      {/* Step 4: Live Summary KPI Cards for Current Filter Selection (SDD-Compliant) */}
+      {showUnspecCol && sddTotals && (
+        <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+          <div>
+            <strong>SDD Reconciliation Notice:</strong>{' '}
+            <strong>{sddTotals.population.unspecified.toLocaleString()}</strong>{' '}
+            record(s) have missing/unmapped <code className="font-mono">a03_sex</code>{' '}
+            and are shown in dedicated <strong>Unspecified (U)</strong> columns so{' '}
+            <code className="font-mono">Male + Female + Unspecified = Total</code> always
+            reconciles.
+          </div>
+        </div>
+      )}
+
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
           <div className="text-[11px] text-slate-400">
@@ -957,10 +1049,19 @@ export const ReportGeneratorPage: React.FC = () => {
               : (summary?.totalMatchingRows ?? 0)
             ).toLocaleString()}
           </div>
-          <div className="mt-1 text-[10px] text-sky-400">
-            {selectedCriteria.length === 0
-              ? 'All Enumerated Records'
-              : `${selectedCriteria.length} CBMS Filter${selectedCriteria.length > 1 ? 's' : ''} (${matchMode.toUpperCase()})`}
+          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-sky-400">
+            {sddTotals && sddTotals.population.total > 0 ? (
+              <>
+                <SddInlineSplit sdd={sddTotals.population} showPercentages compact />
+                <span className="text-slate-400">
+                  · Ratio {sddTotals.sexRatio !== null ? `${sddTotals.sexRatio}:100` : 'N/A'}
+                </span>
+              </>
+            ) : selectedCriteria.length === 0 ? (
+              'All Enumerated Records'
+            ) : (
+              `${selectedCriteria.length} CBMS Filter${selectedCriteria.length > 1 ? 's' : ''} (${matchMode.toUpperCase()})`
+            )}
           </div>
         </div>
 
@@ -970,7 +1071,7 @@ export const ReportGeneratorPage: React.FC = () => {
             {(summary?.totalPoorHouseholds ?? 0).toLocaleString()}
           </div>
           <div className="mt-1 text-[10px] text-slate-400">
-            Col 306 (poor = 1)
+            Household-Level · Col 306 (poor = 1)
           </div>
         </div>
 
@@ -980,7 +1081,7 @@ export const ReportGeneratorPage: React.FC = () => {
             {(summary?.totalFourPsHouseholds ?? 0).toLocaleString()}
           </div>
           <div className="mt-1 text-[10px] text-slate-400">
-            Section M (m05_a_4ps = 1)
+            Household-Level · Sec M (m05_a_4ps = 1)
           </div>
         </div>
 
@@ -992,7 +1093,11 @@ export const ReportGeneratorPage: React.FC = () => {
             {(summary?.totalOutOfSchoolYouth ?? 0).toLocaleString()}
           </div>
           <div className="mt-1 text-[10px] text-slate-400">
-            Section D (Age 6–24 Not in School)
+            {sddTotals && sddTotals.outOfSchoolYouth.total > 0 ? (
+              <SddInlineSplit sdd={sddTotals.outOfSchoolYouth} showPercentages compact />
+            ) : (
+              'Section D (Age 6–24 Not in School)'
+            )}
           </div>
         </div>
 
@@ -1004,8 +1109,22 @@ export const ReportGeneratorPage: React.FC = () => {
             {(summary?.totalSeniorCitizens ?? 0).toLocaleString()} /{' '}
             {(summary?.totalPwdMembers ?? 0).toLocaleString()}
           </div>
-          <div className="mt-1 text-[10px] text-slate-400">
-            Sections A & B (a05_age ≥ 60 / b10_pwd = 1)
+          <div className="mt-1 space-y-0.5 text-[10px] text-slate-400">
+            {sddTotals &&
+            (sddTotals.seniorCitizens.total > 0 || sddTotals.pwd.total > 0) ? (
+              <>
+                <div className="flex items-center gap-1">
+                  <span>Sr:</span>
+                  <SddInlineSplit sdd={sddTotals.seniorCitizens} compact />
+                </div>
+                <div className="flex items-center gap-1">
+                  <span>PWD:</span>
+                  <SddInlineSplit sdd={sddTotals.pwd} compact />
+                </div>
+              </>
+            ) : (
+              'Sections A & B (a05_age ≥ 60 / b10_pwd = 1)'
+            )}
           </div>
         </div>
       </div>
@@ -1040,102 +1159,367 @@ export const ReportGeneratorPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Table 1: BARANGAY_SUMMARY (Accessible to ALL roles including STAFF) */}
+        {/* Table 1: BARANGAY_SUMMARY (SDD-Compliant, Accessible to ALL roles including STAFF) */}
         {reportType === 'BARANGAY_SUMMARY' && (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                  <th className="pb-2.5 pr-3">Barangay (PSGC)</th>
-                  <th className="pb-2.5 px-2 text-right">Total HH</th>
-                  <th className="pb-2.5 px-2 text-right">Population</th>
-                  <th className="pb-2.5 px-2 text-right text-sky-300">
-                    Matching Filter
+                <tr className="border-b border-slate-800/80 text-[10px] uppercase tracking-wider text-slate-400">
+                  <th rowSpan={2} className="pb-2 pr-3 align-bottom">
+                    Barangay (PSGC)
                   </th>
-                  <th className="pb-2.5 px-2 text-right text-rose-300">
+                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom">
+                    Total HH
+                  </th>
+                  <th
+                    colSpan={showUnspecCol ? 5 : 4}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-sky-300"
+                  >
+                    Population (SDD · Sec A)
+                  </th>
+                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom text-sky-300">
+                    Matching HH
+                  </th>
+                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom text-rose-300">
                     Poor HH (%)
                   </th>
-                  <th className="pb-2.5 px-2 text-right text-emerald-300">
+                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom text-emerald-300">
                     4Ps HH
                   </th>
-                  <th className="pb-2.5 px-2 text-right text-amber-300">
-                    4Ps Gap
+                  <th
+                    colSpan={showUnspecCol ? 4 : 3}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-amber-300"
+                  >
+                    OSY (6–24)
                   </th>
-                  <th className="pb-2.5 px-2 text-right text-amber-300">
-                    OSY Count
+                  <th
+                    colSpan={showUnspecCol ? 4 : 3}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-indigo-300"
+                  >
+                    Seniors (60+)
                   </th>
-                  <th className="pb-2.5 px-2 text-right">Seniors (60+)</th>
-                  <th className="pb-2.5 px-2 text-right">PWD</th>
-                  <th className="pb-2.5 px-2 text-right">Fisherfolk</th>
-                  <th className="pb-2.5 px-2 text-right">Farmers</th>
+                  <th
+                    colSpan={showUnspecCol ? 4 : 3}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-purple-300"
+                  >
+                    PWD
+                  </th>
+                  <th
+                    colSpan={showUnspecCol ? 4 : 3}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-pink-300"
+                  >
+                    Solo Parents
+                  </th>
+                  <th
+                    colSpan={showUnspecCol ? 4 : 3}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-cyan-300"
+                  >
+                    Fisherfolk
+                  </th>
+                  <th
+                    colSpan={showUnspecCol ? 4 : 3}
+                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-emerald-300"
+                  >
+                    Farmers
+                  </th>
                   {selectedCriteria.map((cId) => {
                     const meta = REPORT_INDICATOR_MAP.get(cId);
+                    if (meta?.level === 'MEMBER') {
+                      return (
+                        <th
+                          key={cId}
+                          colSpan={showUnspecCol ? 4 : 3}
+                          className="border-b border-slate-800 pb-1.5 px-2 text-center text-sky-300"
+                        >
+                          [Filter] {meta.shortLabel}
+                        </th>
+                      );
+                    }
                     return (
                       <th
                         key={cId}
-                        className="pb-2.5 pl-2 text-right text-sky-300"
+                        rowSpan={2}
+                        className="pb-2 pl-2 text-right align-bottom text-sky-300"
                       >
-                        [Filter] {meta?.shortLabel ?? cId}
+                        [Filter] {meta?.shortLabel ?? cId} (HH)
                       </th>
+                    );
+                  })}
+                </tr>
+                <tr className="border-b border-slate-800 text-[10px] text-slate-400">
+                  {/* Population sub-headers */}
+                  <th className="py-1.5 px-1.5 text-right">Tot</th>
+                  <th className="py-1.5 px-1.5 text-right text-sky-400">M</th>
+                  <th className="py-1.5 px-1.5 text-right text-pink-400">F</th>
+                  {showUnspecCol && (
+                    <th className="py-1.5 px-1.5 text-right text-amber-300">U</th>
+                  )}
+                  <th className="py-1.5 px-1.5 text-right">Ratio</th>
+                  {/* Core Member Indicator sub-headers (6 groups) */}
+                  {['osy', 'sr', 'pwd', 'solo', 'fish', 'farm'].map((grp) => (
+                    <React.Fragment key={grp}>
+                      <th className="py-1.5 px-1.5 text-right">Tot</th>
+                      <th className="py-1.5 px-1.5 text-right text-sky-400">M</th>
+                      <th className="py-1.5 px-1.5 text-right text-pink-400">F</th>
+                      {showUnspecCol && (
+                        <th className="py-1.5 px-1.5 text-right text-amber-300">U</th>
+                      )}
+                    </React.Fragment>
+                  ))}
+                  {/* Dynamic MEMBER-level filter sub-headers */}
+                  {selectedCriteria.map((cId) => {
+                    const meta = REPORT_INDICATOR_MAP.get(cId);
+                    if (meta?.level !== 'MEMBER') return null;
+                    return (
+                      <React.Fragment key={`sub-${cId}`}>
+                        <th className="py-1.5 px-1.5 text-right">Tot</th>
+                        <th className="py-1.5 px-1.5 text-right text-sky-400">M</th>
+                        <th className="py-1.5 px-1.5 text-right text-pink-400">F</th>
+                        {showUnspecCol && (
+                          <th className="py-1.5 px-1.5 text-right text-amber-300">U</th>
+                        )}
+                      </React.Fragment>
                     );
                   })}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {barangayRows.map((r) => (
-                  <tr key={r.barangayGeoCode} className="hover:bg-slate-800/40">
-                    <td className="py-2.5 pr-3">
-                      <span className="font-semibold text-white">
-                        Brgy. {r.barangayName}
-                      </span>
-                      <span className="ml-1.5 font-mono text-[10px] text-slate-500">
-                        {r.barangayGeoCode}
-                      </span>
+                {barangayRows.map((r) => {
+                  const pop =
+                    r.memberSdd?.population ??
+                    createSddCount(
+                      r.totalMales,
+                      r.totalFemales,
+                      r.totalUnspecifiedSex ?? 0,
+                    );
+                  const sr =
+                    r.sexRatio ?? computeSexRatio(pop.male, pop.female);
+                  const osy = getBrgySdd(
+                    r,
+                    r.memberSdd?.outOfSchoolYouth,
+                    r.outOfSchoolYouthCount,
+                  );
+                  const senior = getBrgySdd(
+                    r,
+                    r.memberSdd?.seniorCitizens,
+                    r.seniorCitizensCount,
+                  );
+                  const pwd = getBrgySdd(r, r.memberSdd?.pwd, r.pwdCount);
+                  const solo = getBrgySdd(
+                    r,
+                    r.memberSdd?.soloParents,
+                    r.soloParentCount,
+                  );
+                  const fish = getBrgySdd(
+                    r,
+                    r.memberSdd?.fisherfolk,
+                    r.fisherfolkCount,
+                  );
+                  const farm = getBrgySdd(r, r.memberSdd?.farmer, r.farmerCount);
+
+                  const renderSddCells = (
+                    keyPrefix: string,
+                    sdd: SexDisaggregatedCount,
+                    totalColor = 'text-slate-200',
+                  ) => (
+                    <React.Fragment key={keyPrefix}>
+                      <td
+                        className={`py-2 px-1.5 text-right font-mono font-semibold ${totalColor}`}
+                      >
+                        {sdd.total.toLocaleString()}
+                      </td>
+                      <td className="py-2 px-1.5 text-right font-mono text-sky-300">
+                        {sdd.male.toLocaleString()}
+                      </td>
+                      <td className="py-2 px-1.5 text-right font-mono text-pink-300">
+                        {sdd.female.toLocaleString()}
+                      </td>
+                      {showUnspecCol && (
+                        <td className="py-2 px-1.5 text-right font-mono text-amber-300">
+                          {sdd.unspecified.toLocaleString()}
+                        </td>
+                      )}
+                    </React.Fragment>
+                  );
+
+                  return (
+                    <tr key={r.barangayGeoCode} className="hover:bg-slate-800/40">
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        <span className="font-semibold text-white">
+                          Brgy. {r.barangayName}
+                        </span>
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                          {r.barangayGeoCode}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-slate-200">
+                        {r.totalHouseholds.toLocaleString()}
+                      </td>
+                      {renderSddCells(`${r.barangayGeoCode}-pop`, pop)}
+                      <td className="py-2 px-1.5 text-right font-mono text-slate-300">
+                        {sr !== null ? sr.toFixed(1) : 'N/A'}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono font-bold text-sky-400 whitespace-nowrap">
+                        {r.matchingHouseholds.toLocaleString()} ({r.matchingRate}%)
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-rose-400 whitespace-nowrap">
+                        {r.poorHouseholds.toLocaleString()} ({r.poorRate}%)
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono text-emerald-400">
+                        {r.fourPsHouseholds.toLocaleString()}
+                      </td>
+                      {renderSddCells(`${r.barangayGeoCode}-osy`, osy, 'text-amber-300')}
+                      {renderSddCells(`${r.barangayGeoCode}-sr`, senior, 'text-indigo-300')}
+                      {renderSddCells(`${r.barangayGeoCode}-pwd`, pwd, 'text-purple-300')}
+                      {renderSddCells(`${r.barangayGeoCode}-solo`, solo, 'text-pink-300')}
+                      {renderSddCells(`${r.barangayGeoCode}-fish`, fish, 'text-cyan-300')}
+                      {renderSddCells(`${r.barangayGeoCode}-farm`, farm, 'text-emerald-300')}
+                      {selectedCriteria.map((cId) => {
+                        const meta = REPORT_INDICATOR_MAP.get(cId);
+                        if (meta?.level === 'MEMBER') {
+                          const indSdd =
+                            r.memberSdd?.indicatorSdd[cId] ??
+                            createSddCount(0, 0, r.indicatorCounts[cId] ?? 0);
+                          return renderSddCells(
+                            `${r.barangayGeoCode}-dyn-${cId}`,
+                            indSdd,
+                            'text-sky-300',
+                          );
+                        }
+                        return (
+                          <td
+                            key={cId}
+                            className="py-2 pl-2 text-right font-mono font-bold text-sky-300"
+                          >
+                            {(r.indicatorCounts[cId] ?? 0).toLocaleString()}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+              {barangayRows.length > 0 && sddTotals && (
+                <tfoot>
+                  <tr className="border-t-2 border-slate-700 bg-slate-950/80 font-bold text-white">
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      MUNICIPAL TOTAL (SAN JOSE)
                     </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-200">
-                      {r.totalHouseholds.toLocaleString()}
+                    <td className="py-2.5 px-2 text-right font-mono">
+                      {barangayRows
+                        .reduce((s, r) => s + r.totalHouseholds, 0)
+                        .toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-300">
-                      {r.totalPopulation.toLocaleString()}
+                    <td className="py-2.5 px-1.5 text-right font-mono">
+                      {sddTotals.population.total.toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-2 text-right font-mono font-bold text-sky-400">
-                      {r.matchingHouseholds.toLocaleString()} ({r.matchingRate}%)
+                    <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
+                      {sddTotals.population.male.toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-rose-400">
-                      {r.poorHouseholds.toLocaleString()} ({r.poorRate}%)
+                    <td className="py-2.5 px-1.5 text-right font-mono text-pink-300">
+                      {sddTotals.population.female.toLocaleString()}
                     </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-emerald-400">
-                      {r.fourPsHouseholds.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-amber-300">
-                      {r.no4psPoorHouseholds.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono font-semibold text-amber-400">
-                      {r.outOfSchoolYouthCount.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-300">
-                      {r.seniorCitizensCount.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-indigo-300">
-                      {r.pwdCount.toLocaleString()}
+                    {showUnspecCol && (
+                      <td className="py-2.5 px-1.5 text-right font-mono text-amber-300">
+                        {sddTotals.population.unspecified.toLocaleString()}
+                      </td>
+                    )}
+                    <td className="py-2.5 px-1.5 text-right font-mono">
+                      {sddTotals.sexRatio !== null
+                        ? sddTotals.sexRatio.toFixed(1)
+                        : 'N/A'}
                     </td>
                     <td className="py-2.5 px-2 text-right font-mono text-sky-300">
-                      {r.fisherfolkCount.toLocaleString()}
+                      {barangayRows
+                        .reduce((s, r) => s + r.matchingHouseholds, 0)
+                        .toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-rose-300">
+                      {barangayRows
+                        .reduce((s, r) => s + r.poorHouseholds, 0)
+                        .toLocaleString()}
                     </td>
                     <td className="py-2.5 px-2 text-right font-mono text-emerald-300">
-                      {r.farmerCount.toLocaleString()}
+                      {barangayRows
+                        .reduce((s, r) => s + r.fourPsHouseholds, 0)
+                        .toLocaleString()}
                     </td>
-                    {selectedCriteria.map((cId) => (
-                      <td
-                        key={cId}
-                        className="py-2.5 pl-2 text-right font-mono font-bold text-sky-300"
-                      >
-                        {(r.indicatorCounts[cId] ?? 0).toLocaleString()}
-                      </td>
+                    {[
+                      sddTotals.outOfSchoolYouth,
+                      sddTotals.seniorCitizens,
+                      sddTotals.pwd,
+                      sddTotals.soloParents,
+                      sddTotals.fisherfolk,
+                      sddTotals.farmer,
+                    ].map((sdd, idx) => (
+                      <React.Fragment key={`foot-${idx}`}>
+                        <td className="py-2.5 px-1.5 text-right font-mono">
+                          {sdd.total.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
+                          {sdd.male.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-1.5 text-right font-mono text-pink-300">
+                          {sdd.female.toLocaleString()}
+                        </td>
+                        {showUnspecCol && (
+                          <td className="py-2.5 px-1.5 text-right font-mono text-amber-300">
+                            {sdd.unspecified.toLocaleString()}
+                          </td>
+                        )}
+                      </React.Fragment>
                     ))}
+                    {selectedCriteria.map((cId) => {
+                      const meta = REPORT_INDICATOR_MAP.get(cId);
+                      if (meta?.level === 'MEMBER') {
+                        const totM = barangayRows.reduce(
+                          (s, r) => s + (r.memberSdd?.indicatorSdd[cId]?.male ?? 0),
+                          0,
+                        );
+                        const totF = barangayRows.reduce(
+                          (s, r) =>
+                            s + (r.memberSdd?.indicatorSdd[cId]?.female ?? 0),
+                          0,
+                        );
+                        const totU = barangayRows.reduce(
+                          (s, r) =>
+                            s + (r.memberSdd?.indicatorSdd[cId]?.unspecified ?? 0),
+                          0,
+                        );
+                        const dynTot = totM + totF + totU;
+                        return (
+                          <React.Fragment key={`foot-dyn-${cId}`}>
+                            <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
+                              {dynTot.toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
+                              {totM.toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-1.5 text-right font-mono text-pink-300">
+                              {totF.toLocaleString()}
+                            </td>
+                            {showUnspecCol && (
+                              <td className="py-2.5 px-1.5 text-right font-mono text-amber-300">
+                                {totU.toLocaleString()}
+                              </td>
+                            )}
+                          </React.Fragment>
+                        );
+                      }
+                      return (
+                        <td
+                          key={`foot-dyn-${cId}`}
+                          className="py-2.5 pl-2 text-right font-mono text-sky-300"
+                        >
+                          {barangayRows
+                            .reduce((s, r) => s + (r.indicatorCounts[cId] ?? 0), 0)
+                            .toLocaleString()}
+                        </td>
+                      );
+                    })}
                   </tr>
-                ))}
-              </tbody>
+                </tfoot>
+              )}
             </table>
           </div>
         )}
@@ -1274,8 +1658,19 @@ export const ReportGeneratorPage: React.FC = () => {
                         {m.sitioPurok}
                       </span>
                     </td>
-                    <td className="py-2.5 px-2 font-mono text-slate-200">
-                      {m.sex} • {m.age} yrs
+                    <td className="py-2.5 px-2 font-mono text-slate-200 whitespace-nowrap">
+                      <span
+                        className={`mr-1.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          m.sex === 'Male'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : m.sex === 'Female'
+                              ? 'bg-pink-500/20 text-pink-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {m.sex}
+                      </span>
+                      {m.age} yrs
                     </td>
                     <td className="py-2.5 px-2 text-slate-300">
                       {m.relationToHead}

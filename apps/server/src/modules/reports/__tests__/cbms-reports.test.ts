@@ -1,24 +1,36 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import ExcelJS from 'exceljs';
 import {
+  AGE_SEX_COHORTS,
   CBMS_REPORT_DIMENSIONS,
   CBMS_REPORT_INDICATORS,
   CBMS_SECTIONS,
-   REPORT_INDICATOR_MAP,
+  REPORT_INDICATOR_MAP,
   ReportFilterQuerySchema,
   canAccessHouseholdData,
   canAccessMemberData,
   canExportReportType,
+  computeGenderParityIndex,
+  computeSexRatio,
+  computeSexSharePct,
+  createSddCount,
   getRequiredTablesForIndicators,
+  hasUnspecifiedSex,
+  mapSexCodeToLabel,
+  sumSddCounts,
 } from '@cbms/shared';
 import {
+  buildExportTabularRows,
   buildSampleReportData,
   countHouseholdFamiliesFromB02,
   generateCsvReportString,
   generateExcelReportBuffer,
   getHouseholdIndicatorSqlPredicate,
   getMemberIndicatorSqlPredicate,
+  getSexFilterSqlCode,
   sanitizeHouseholdRowForRole,
+  splitCountBySexRatio,
 } from '../reports.service.js';
 import { resolveReportUserRole } from '../reports.routes.js';
 
@@ -344,5 +356,131 @@ describe('CBMS 8-Dimension Report Engine, Selective Section Joins & Tiered RBAC'
       );
       assert.ok((row.multiFamilyHouseholds ?? 0) >= 0);
     }
+  });
+
+  it('computes RA 9710 SDD helpers, reconciliation invariants, Sex Ratio, and Gender Parity Index accurately', () => {
+    assert.equal(mapSexCodeToLabel(1), 'Male');
+    assert.equal(mapSexCodeToLabel(2), 'Female');
+    assert.equal(mapSexCodeToLabel(null), 'Unspecified');
+    assert.equal(mapSexCodeToLabel(9), 'Unspecified');
+
+    const c1 = createSddCount(105, 100, 0);
+    assert.equal(c1.total, 205);
+    assert.equal(computeSexRatio(c1.male, c1.female), 105);
+    assert.equal(computeGenderParityIndex(c1.male, c1.female), 0.95);
+    assert.equal(computeSexSharePct(c1.female, c1.total), 48.8);
+    assert.equal(hasUnspecifiedSex([c1]), false);
+
+    // Zero-division guards
+    assert.equal(computeSexRatio(10, 0), null);
+    assert.equal(computeGenderParityIndex(0, 10), null);
+    assert.equal(computeSexSharePct(0, 0), 0);
+
+    // Unspecified tracking reconciliation
+    const c2 = splitCountBySexRatio(53, 0.5, 3);
+    assert.equal(c2.unspecified, 3);
+    assert.equal(c2.male + c2.female + c2.unspecified, 53);
+    assert.equal(hasUnspecifiedSex([c1, c2]), true);
+    assert.equal(sumSddCounts([c1, c2]).total, 258);
+
+    // SQL sex filter mapping & EXISTS semijoin sex scoping
+    assert.equal(getSexFilterSqlCode('ALL'), null);
+    assert.equal(getSexFilterSqlCode('MALE'), 1);
+    assert.equal(getSexFilterSqlCode('FEMALE'), 2);
+    assert.ok(
+      getHouseholdIndicatorSqlPredicate('solo_parent', 'FEMALE').includes('mdc.a03_sex = 2'),
+    );
+    assert.equal(
+      getHouseholdIndicatorSqlPredicate('poor', 'FEMALE').includes('a03_sex'),
+      false,
+    );
+  });
+
+  it('produces SDD-compliant BARANGAY_SUMMARY breakdowns, honors sexFilter, and exports SDD CSV + 2-sheet Excel with conditional Unspecified columns', async () => {
+    const query = ReportFilterQuerySchema.parse({
+      surveyYear: 2024,
+      reportType: 'BARANGAY_SUMMARY',
+      barangayGeoCode: 'ALL',
+      criteria: 'out_of_school_youth,no_4ps_poor',
+      matchMode: 'any',
+    });
+    assert.equal(query.sexFilter, 'ALL');
+
+    const report = buildSampleReportData(query, true, 'STAFF');
+    assert.ok(report.summary.sddTotals);
+    assert.equal(report.summary.sddTotals.hasUnspecifiedSex, false);
+
+    // Verify every barangay reconciles Male + Female + Unspecified === Total for population & age cohorts
+    for (const row of report.barangayRows ?? []) {
+      assert.ok(row.memberSdd, `Expected memberSdd for ${row.barangayName}`);
+      assert.equal(
+        row.memberSdd.population.male +
+          row.memberSdd.population.female +
+          row.memberSdd.population.unspecified,
+        row.totalPopulation,
+      );
+      const cohortSum = sumSddCounts(
+        AGE_SEX_COHORTS.map((c) => row.memberSdd!.ageCohorts[c.id]),
+      );
+      assert.equal(cohortSum.male, row.memberSdd.population.male);
+      assert.equal(cohortSum.female, row.memberSdd.population.female);
+      assert.equal(cohortSum.total, row.memberSdd.population.total);
+      assert.equal(row.memberSdd.pregnantOrLactating.male, 0);
+    }
+
+    // CSV export includes Male/Female columns for member indicators, HH column for household filters, and omits Unspecified when 0
+    const csvStr = await generateCsvReportString(report, query, 'STAFF');
+    assert.ok(csvStr.includes('Population (Male)'));
+    assert.ok(csvStr.includes('Population (Female)'));
+    assert.ok(csvStr.includes('Sex Ratio (M/100F)'));
+    assert.ok(csvStr.includes('Out-of-School Youth (OSY) - Male'));
+    assert.ok(csvStr.includes('Out-of-School Youth (OSY) - Female'));
+    assert.ok(csvStr.includes('[Filter] Out-of-School Youth (OSY) - Female'));
+    assert.ok(csvStr.includes('[Filter] 4Ps Gap (Poor No 4Ps) (HH)'));
+    assert.equal(csvStr.includes('Unspecified'), false);
+
+    // When unspecified > 0 exists, Unspecified columns MUST surface so totals reconcile
+    const reportWithUnspec = structuredClone(report);
+    const firstBrgy = reportWithUnspec.barangayRows![0]!;
+    firstBrgy.totalUnspecifiedSex = 2;
+    firstBrgy.memberSdd!.population = createSddCount(
+      firstBrgy.totalMales,
+      firstBrgy.totalFemales,
+      2,
+    );
+    reportWithUnspec.summary.sddTotals!.hasUnspecifiedSex = true;
+    const { columns: unspecCols } = buildExportTabularRows(reportWithUnspec, query, 'STAFF');
+    assert.ok(unspecCols.some((c) => c.header === 'Population (Unspecified)'));
+    assert.ok(unspecCols.some((c) => c.header === 'Out-of-School Youth (OSY) - Unspecified'));
+
+    // Excel export contains BOTH primary report sheet AND "SDD & Gender Parity Summary" sheet
+    const xlsxBuffer = await generateExcelReportBuffer(report, query, 'ADMIN');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(new Uint8Array(xlsxBuffer).buffer);
+    assert.equal(wb.worksheets.length, 2);
+    assert.equal(wb.worksheets[0]!.name, 'Barangay Summary Report');
+    assert.equal(wb.worksheets[1]!.name, 'SDD & Gender Parity Summary');
+    const sddSheetText = JSON.stringify(wb.worksheets[1]!.getSheetValues());
+    assert.ok(sddSheetText.includes('AGE-SEX POPULATION STRUCTURE'));
+    assert.ok(sddSheetText.includes('GPI (F/M)'));
+
+    // sexFilter = FEMALE on MEMBER_ROSTER returns strictly Female members
+    const femaleQuery = ReportFilterQuerySchema.parse({
+      surveyYear: 2024,
+      reportType: 'MEMBER_ROSTER',
+      barangayGeoCode: 'ALL',
+      sexFilter: 'female',
+    });
+    assert.equal(femaleQuery.sexFilter, 'FEMALE');
+    const femaleMembers = buildSampleReportData(femaleQuery, true, 'ADMIN');
+    assert.ok((femaleMembers.memberRows?.length ?? 0) > 0);
+    for (const m of femaleMembers.memberRows ?? []) {
+      assert.equal(m.sex, 'Female');
+    }
+    assert.equal(femaleMembers.summary.sddTotals?.population.male, 0);
+    assert.equal(
+      femaleMembers.summary.sddTotals?.population.female,
+      femaleMembers.memberRows!.length,
+    );
   });
 });

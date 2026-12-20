@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { UserRoleSchema, type ReportTypeId } from './rbac.js';
 import { REPORT_INDICATOR_MAP, type ReportIndicatorId } from './cbms-dictionary.js';
+import type {
+  AgeSexCohortId,
+  MemberSexLabel,
+  SexDisaggregatedCount,
+  SexFilterMode,
+} from './sdd.js';
 
 export const ChoroplethQuerySchema = z.object({
   surveyYear: z.coerce.number().int().min(2000).max(2100).default(2024),
@@ -161,6 +167,13 @@ export const ReportFilterQuerySchema = z.object({
         .filter((s) => s.length > 0 && REPORT_INDICATOR_MAP.has(s));
     }),
   matchMode: z.enum(['all', 'any']).default('all'),
+  sexFilter: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .pipe(z.enum(['ALL', 'MALE', 'FEMALE']))
+    .optional()
+    .default('ALL'),
   waiverOnly: z
     .union([z.boolean(), z.string()])
     .optional()
@@ -173,6 +186,25 @@ export const ReportFilterQuerySchema = z.object({
 
 export type ReportFilterQuery = z.infer<typeof ReportFilterQuerySchema>;
 
+export interface BarangayMemberSddBreakdown {
+  population: SexDisaggregatedCount;
+  ageCohorts: Record<AgeSexCohortId, SexDisaggregatedCount>;
+  outOfSchoolYouth: SexDisaggregatedCount;
+  attendingSchool: SexDisaggregatedCount;
+  nonLiterate: SexDisaggregatedCount;
+  tvet: SexDisaggregatedCount;
+  seniorCitizens: SexDisaggregatedCount;
+  pwd: SexDisaggregatedCount;
+  soloParents: SexDisaggregatedCount;
+  pregnantOrLactating: SexDisaggregatedCount;
+  fisherfolk: SexDisaggregatedCount;
+  farmer: SexDisaggregatedCount;
+  unemployed: SexDisaggregatedCount;
+  underemployed: SexDisaggregatedCount;
+  ofw: SexDisaggregatedCount;
+  indicatorSdd: Partial<Record<ReportIndicatorId, SexDisaggregatedCount>>;
+}
+
 export interface BarangayAggregatedReportRow {
   barangayGeoCode: string;
   barangayName: string;
@@ -182,6 +214,9 @@ export interface BarangayAggregatedReportRow {
   totalPopulation: number;
   totalMales: number;
   totalFemales: number;
+  totalUnspecifiedSex?: number;
+  sexRatio?: number | null;
+  memberSdd?: BarangayMemberSddBreakdown;
   matchingHouseholds: number;
   matchingRate: number;
   poorHouseholds: number;
@@ -263,7 +298,7 @@ export interface MemberReportRosterRow {
   firstName: string;
   middleName: string;
   suffix: string;
-  sex: 'Male' | 'Female';
+  sex: MemberSexLabel;
   age: number;
   relationToHead: string;
   isSeniorCitizen: boolean;
@@ -283,12 +318,27 @@ export interface MemberReportRosterRow {
   matchedIndicators: ReportIndicatorId[];
 }
 
+export interface ReportSummarySddTotals {
+  population: SexDisaggregatedCount;
+  sexRatio: number | null;
+  hasUnspecifiedSex: boolean;
+  outOfSchoolYouth: SexDisaggregatedCount;
+  seniorCitizens: SexDisaggregatedCount;
+  pwd: SexDisaggregatedCount;
+  soloParents: SexDisaggregatedCount;
+  fisherfolk: SexDisaggregatedCount;
+  farmer: SexDisaggregatedCount;
+  unemployed: SexDisaggregatedCount;
+  ageCohorts?: Record<AgeSexCohortId, SexDisaggregatedCount>;
+}
+
 export interface ReportPreviewSummary {
   surveyYear: number;
   reportType: ReportTypeId;
   barangayGeoCode: string;
   criteria: ReportIndicatorId[];
   matchMode: ReportCriteriaMatchMode;
+  sexFilter?: SexFilterMode;
   waiverOnly: boolean;
   usingSampleFallback: boolean;
   totalMatchingRows: number;
@@ -299,6 +349,7 @@ export interface ReportPreviewSummary {
   totalOutOfSchoolYouth: number;
   totalSeniorCitizens: number;
   totalPwdMembers: number;
+  sddTotals?: ReportSummarySddTotals;
   prunedHouseholdTablesJoined: string[];
   prunedMemberTablesJoined: string[];
 }

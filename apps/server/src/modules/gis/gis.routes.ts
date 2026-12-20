@@ -5,6 +5,8 @@ import {
   CBMS_SECTIONS,
   HEADLINE_CHOROPLETH_METRICS,
   LANDMARK_SECTORS,
+  computeSexRatio,
+  computeSexSharePct,
 } from '@cbms/shared';
 import { db } from '../../db/kysely.js';
 
@@ -44,6 +46,8 @@ gisRouter.get('/choropleth', async (req, res) => {
       city_mun_name: string;
       total_households: string;
       total_population: string;
+      total_males: string;
+      total_females: string;
       poor_households: string;
       near_poor_5_households: string;
       near_poor_10_households: string;
@@ -65,6 +69,8 @@ gisRouter.get('/choropleth', async (req, res) => {
         cm.name AS city_mun_name,
         COALESCE(mv.total_households, 0)::text AS total_households,
         COALESCE(mv.total_population, 0)::text AS total_population,
+        COALESCE(mv.total_males, 0)::text AS total_males,
+        COALESCE(mv.total_females, 0)::text AS total_females,
         COALESCE(mv.poor_households, 0)::text AS poor_households,
         COALESCE(mv.near_poor_5_households, 0)::text AS near_poor_5_households,
         COALESCE(mv.near_poor_10_households, 0)::text AS near_poor_10_households,
@@ -89,6 +95,10 @@ gisRouter.get('/choropleth', async (req, res) => {
 
     const features = rows.map((row) => {
       const totalHh = Number(row.total_households);
+      const totalPop = Number(row.total_population);
+      const totalMales = Number(row.total_males);
+      const totalFemales = Number(row.total_females);
+      const totalUnspecifiedSex = Math.max(0, totalPop - totalMales - totalFemales);
       const poorHh = Number(row.poor_households);
       const nearPoor5Hh = Number(row.near_poor_5_households);
       const nearPoor10Hh = Number(row.near_poor_10_households);
@@ -109,7 +119,13 @@ gisRouter.get('/choropleth', async (req, res) => {
           barangayName: row.barangay_name,
           cityMunName: row.city_mun_name,
           totalHouseholds: totalHh,
-          totalPopulation: Number(row.total_population),
+          totalPopulation: totalPop,
+          totalMales,
+          totalFemales,
+          totalUnspecifiedSex,
+          malePct: computeSexSharePct(totalMales, totalPop),
+          femalePct: computeSexSharePct(totalFemales, totalPop),
+          sexRatio: computeSexRatio(totalMales, totalFemales),
           poorHouseholds: poorHh,
           labelLng: row.label_lng,
           labelLat: row.label_lat,

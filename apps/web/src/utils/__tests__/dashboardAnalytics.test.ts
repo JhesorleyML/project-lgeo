@@ -1,14 +1,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type { BarangayAggregatedReportRow } from "@cbms/shared";
+import { createSddCount, type BarangayAggregatedReportRow } from "@cbms/shared";
 import {
   aggregateGisInfrastructureData,
   build10AxisMpiRadarData,
+  buildAgeSexPyramidData,
+  buildBarangaySddIndicatorBars,
   buildEducationChartData,
   buildExecutiveKpiSummary,
   buildFourPsGapChartData,
   buildGraduatedPovertyCurveData,
   buildLivelihoodChartData,
+  buildSectoralSddParityData,
   buildVulnerableSectorBars,
   buildYoYComparisonRows,
   computeKpiScrollState,
@@ -473,5 +476,111 @@ describe("Web-GIS Dashboard Visualizations & Anti-Clutter Analytics Transformati
     assert.equal(reportOnly.osyRate, "11.9");
     assert.equal(reportOnly.fisherfolkRate, "22.4");
     assert.equal(reportOnly.farmerRate, "16.3");
+  });
+
+  it("builds RA 9710 SDD Age-Sex Pyramid, Sectoral Parity Matrix, Barangay M/F Split Bars, and Choropleth Sex Ratios", () => {
+    const sddChoropleth = parseChoroplethFeatures([
+      {
+        properties: {
+          barangayGeoCode: "1608506001",
+          barangayName: "Aurelio",
+          totalHouseholds: 612,
+          totalPopulation: 2685,
+          totalMales: 1375,
+          totalFemales: 1310,
+          poorHouseholds: 174,
+          poor_rate: 28.4,
+        },
+      },
+    ]);
+    assert.equal(sddChoropleth[0]!.totalMales, 1375);
+    assert.equal(sddChoropleth[0]!.totalFemales, 1310);
+    assert.equal(sddChoropleth[0]!.totalUnspecifiedSex, 0);
+    assert.equal(sddChoropleth[0]!.sexRatio, 105);
+
+    const sddReportRows: BarangayAggregatedReportRow[] = [
+      {
+        ...MOCK_BARANGAY_REPORT_ROWS[0]!,
+        totalUnspecifiedSex: 0,
+        sexRatio: 105,
+        memberSdd: {
+          population: createSddCount(1375, 1310, 0),
+          ageCohorts: {
+            "0_4": createSddCount(130, 120, 0),
+            "5_14": createSddCount(275, 255, 0),
+            "15_24": createSddCount(260, 240, 0),
+            "25_59": createSddCount(627, 593, 0),
+            "60_plus": createSddCount(83, 102, 0),
+          },
+          outOfSchoolYouth: createSddCount(40, 32, 0),
+          attendingSchool: createSddCount(208, 202, 0),
+          nonLiterate: createSddCount(15, 13, 0),
+          tvet: createSddCount(45, 39, 0),
+          seniorCitizens: createSddCount(83, 102, 0),
+          pwd: createSddCount(28, 26, 0),
+          soloParents: createSddCount(9, 30, 0),
+          pregnantOrLactating: createSddCount(0, 31, 0),
+          fisherfolk: createSddCount(97, 21, 0),
+          farmer: createSddCount(60, 28, 0),
+          unemployed: createSddCount(35, 29, 0),
+          underemployed: createSddCount(65, 47, 0),
+          ofw: createSddCount(16, 18, 0),
+          indicatorSdd: {},
+        },
+      },
+    ];
+
+    // Age-Sex Pyramid: ordered 60+ -> 0-4, maleNegative is <= 0
+    const pyramid = buildAgeSexPyramidData(sddReportRows, "ALL", "count");
+    assert.equal(pyramid.length, 5);
+    assert.equal(pyramid[0]!.cohortId, "60_plus");
+    assert.equal(pyramid[4]!.cohortId, "0_4");
+    assert.equal(pyramid[0]!.maleNegative, -83);
+    assert.equal(pyramid[0]!.femaleValue, 102);
+    assert.equal(
+      pyramid.reduce((s, d) => s + d.totalCount, 0),
+      2685,
+    );
+
+    // Sectoral SDD Parity Matrix: solo parents GPI > 1 (female majority), fisherfolk GPI < 1 (male majority)
+    const parity = buildSectoralSddParityData(sddReportRows, "ALL", "rate");
+    const soloRow = parity.find((d) => d.id === "solo_parent")!;
+    const fishRow = parity.find((d) => d.id === "fisherfolk")!;
+    assert.ok(soloRow.gpi !== null && soloRow.gpi > 3);
+    assert.ok(fishRow.gpi !== null && fishRow.gpi < 0.3);
+    assert.equal(
+      Number((soloRow.maleValue + soloRow.femaleValue).toFixed(1)),
+      100,
+    );
+
+    // Barangay SDD indicator bars
+    const osyBars = buildBarangaySddIndicatorBars(
+      sddReportRows,
+      "outOfSchoolYouth",
+      "count",
+    );
+    assert.equal(osyBars[0]!.maleCount, 40);
+    assert.equal(osyBars[0]!.femaleCount, 32);
+    assert.equal(osyBars[0]!.totalCount, 72);
+
+    // Vulnerable sector bars distinguish MEMBER (with sdd) vs HOUSEHOLD (without sdd)
+    const vulnBars = buildVulnerableSectorBars(sddReportRows, "ALL", "count");
+    const seniorBar = vulnBars.find((b) => b.id === "senior_citizen")!;
+    const waterBar = vulnBars.find((b) => b.id === "unimproved_water")!;
+    assert.equal(seniorBar.level, "MEMBER");
+    assert.equal(seniorBar.maleValue, 83);
+    assert.equal(seniorBar.femaleValue, 102);
+    assert.equal(waterBar.level, "HOUSEHOLD");
+    assert.equal(waterBar.sdd, undefined);
+
+    // Executive KPI summary exposes SDD fields
+    const kpi = buildExecutiveKpiSummary(sddChoropleth, sddReportRows);
+    assert.equal(kpi.totalMales, 1375);
+    assert.equal(kpi.totalFemales, 1310);
+    assert.equal(kpi.sexRatio, 105);
+    assert.equal(kpi.osySdd.male, 40);
+    assert.equal(kpi.osySdd.female, 32);
+    assert.equal(kpi.fisherfolkSdd.male, 97);
+    assert.equal(kpi.fisherfolkSdd.female, 21);
   });
 });
