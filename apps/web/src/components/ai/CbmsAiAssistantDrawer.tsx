@@ -377,7 +377,7 @@ export const CbmsAiAssistantDrawer: React.FC = () => {
           onClick={toggleAiDrawer}
           aria-label="Ask Jose — Open CBMS AI Decision Support Analyst (Zero-PII RA 10173)"
           title="Ask Jose — San Jose CBMS AI Decision Support Analyst (Zero-PII)"
-          className={`group fixed z-50 flex h-12 items-center justify-center rounded-full border border-emerald-500/50 bg-slate-900/90 bg-gradient-to-br from-emerald-950/85 via-slate-900/95 to-emerald-900/60 px-3.5 text-emerald-400 shadow-xl shadow-emerald-950/60 backdrop-blur-md transition-all duration-300 ease-out hover:border-emerald-400 hover:from-emerald-900/90 hover:via-slate-900/95 hover:to-emerald-800/70 hover:text-emerald-200 hover:shadow-emerald-500/25 focus:outline-none focus:ring-2 focus:ring-emerald-400/60 ${
+          className={`group fixed z-50 flex h-12 items-center justify-center rounded-full border border-emerald-500/50 bg-slate-900/90 bg-gradient-to-br from-emerald-950/85 via-slate-900/95 to-emerald-900/60 px-3.5 text-emerald-400 shadow-xl shadow-emerald-950/60 backdrop-blur-md transition-all duration-300 ease-out hover:border-emerald-400 hover:from-emerald-900/90 hover:via-slate-900/95 hover:to-emerald-800/70 hover:text-emerald-200 hover:shadow-emerald-500/25 focus:outline-none focus:ring-2 focus:ring-emerald-400/60 print:hidden ${
             activePage === "map" ? "right-4 bottom-16" : "right-5 bottom-5"
           }`}
         >
@@ -405,7 +405,7 @@ export const CbmsAiAssistantDrawer: React.FC = () => {
 
       {/* Slide-Over AI Decision Support Drawer */}
       {isAiDrawerOpen && (
-        <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col border-l border-slate-800 bg-slate-900/98 text-slate-100 shadow-2xl backdrop-blur-md">
+        <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-xl flex-col border-l border-slate-800 bg-slate-900/98 text-slate-100 shadow-2xl backdrop-blur-md print:hidden">
           {/* Header */}
           <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/80 px-4 py-3">
             <div className="flex items-center gap-2.5">

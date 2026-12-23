@@ -23,6 +23,13 @@ const EnvSchema = z.object({
   DB_POOL_MAX: z.coerce.number().default(20),
   JWT_SECRET: z.string().default("dev-cbms-secret-key-change-in-production"),
   JWT_EXPIRES_IN: z.string().default("8h"),
+  ALLOW_DEV_ROLE_HEADER: z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((v) => {
+      if (v === undefined || v === "") return undefined;
+      return v === true || v === "true" || v === "1";
+    }),
   AI_PROVIDER: z
     .enum(["builtin", "gemini", "openai", "ollama"])
     .default("builtin"),
@@ -33,6 +40,17 @@ const EnvSchema = z.object({
 });
 
 export const env = EnvSchema.parse(process.env);
+
+/**
+ * Allows `x-cbms-role` dev role-switcher header ONLY when explicitly enabled
+ * or in non-production environments. In production, verified JWT `req.user.role` is strictly required.
+ */
+export function isDevRoleHeaderAllowed(): boolean {
+  if (env.ALLOW_DEV_ROLE_HEADER !== undefined) {
+    return env.ALLOW_DEV_ROLE_HEADER;
+  }
+  return env.NODE_ENV !== "production";
+}
 
 /**
  * Reloads .env dynamically and resolves the effective AI provider & API key.

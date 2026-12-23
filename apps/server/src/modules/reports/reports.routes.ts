@@ -6,44 +6,54 @@ import {
   canExportReportType,
   type UserRole,
 } from '@cbms/shared';
+import { isDevRoleHeaderAllowed } from '../../config/env.js';
 import {
   executeReportQuery,
-  generateCsvReportString,
-  generateExcelReportBuffer,
+  prepareReportStreamExport,
+  streamCsvReportToStream,
+  streamExcelReportToStream,
 } from './reports.service.js';
 
 export const reportsRouter = Router();
 
-export function resolveReportUserRole(req: {
-  user?: { role: UserRole };
-  headers: Record<string, string | string[] | undefined>;
-  query?: Record<string, unknown>;
-}): UserRole {
+const VALID_ROLES = new Set<UserRole>([
+  'ADMIN',
+  'MUNICIPAL_STATISTICIAN',
+  'MPDC',
+  'STAFF',
+]);
+
+/**
+ * Resolves the effective RBAC role for a report request.
+ * - Verified JWT `req.user.role` ALWAYS takes precedence.
+ * - Unauthenticated `x-cbms-role` dev role-switcher header is permitted ONLY when
+ *   `allowDevHeader` is true (non-production or explicit `ALLOW_DEV_ROLE_HEADER=true`).
+ * - Unauthenticated `?role=` query parameters are NEVER trusted in production.
+ */
+export function resolveReportUserRole(
+  req: {
+    user?: { role: UserRole };
+    headers: Record<string, string | string[] | undefined>;
+    query?: Record<string, unknown>;
+  },
+  allowDevHeader: boolean = isDevRoleHeaderAllowed(),
+): UserRole {
   if (req.user?.role) return req.user.role;
-  const headerRole = String(req.headers['x-cbms-role'] ?? '').trim().toUpperCase();
-  if (
-    headerRole === 'ADMIN' ||
-    headerRole === 'MUNICIPAL_STATISTICIAN' ||
-    headerRole === 'MPDC' ||
-    headerRole === 'STAFF'
-  ) {
+  if (!allowDevHeader) return 'STAFF';
+
+  const headerRole = String(req.headers['x-cbms-role'] ?? '')
+    .trim()
+    .toUpperCase() as UserRole;
+  if (VALID_ROLES.has(headerRole)) {
     return headerRole;
   }
-  const queryRole = String(req.query?.role ?? '').trim().toUpperCase();
-  if (
-    queryRole === 'ADMIN' ||
-    queryRole === 'MUNICIPAL_STATISTICIAN' ||
-    queryRole === 'MPDC' ||
-    queryRole === 'STAFF'
-  ) {
-    return queryRole;
-  }
+
   return 'STAFF';
 }
 
 /**
  * GET /api/v1/reports/metadata
- * Returns the 8 CBMS Report Dimensions and 43+ Whitelisted Indicators covering all 15 Sections (A-O + Poverty)
+ * Returns the 8 CBMS Report Dimensions and 45 Whitelisted Indicators covering all 15 Sections (A-O + Poverty)
  */
 reportsRouter.get('/metadata', (_req, res) => {
   res.json({
@@ -54,10 +64,7 @@ reportsRouter.get('/metadata', (_req, res) => {
 
 /**
  * GET /api/v1/reports/preview
- * Evaluates multi-dimension CBMS filters and returns live summary KPIs + preview rows.
- * Tiered RBAC:
- * - STAFF is allowed on BARANGAY_SUMMARY and HOUSEHOLD_ROSTER (household-level data only; member-level data is stripped).
- * - MEMBER_ROSTER requires ADMIN, MUNICIPAL_STATISTICIAN, or MPDC.
+ * Evaluates multi-dimension CBMS filters with true selective join pruning and returns live summary KPIs + preview rows.
  */
 reportsRouter.get('/preview', async (req, res) => {
   const parsed = ReportFilterQuerySchema.safeParse(req.query);
@@ -94,7 +101,8 @@ reportsRouter.get('/preview', async (req, res) => {
 
 /**
  * GET /api/v1/reports/export
- * Generates and downloads an Excel (.xlsx) or CSV (.csv) CBMS Report based on active filters.
+ * Streams a strict filter-scoped Excel (.xlsx) or UTF-8 BOM CSV (.csv) CBMS Report
+ * in bounded 1,000-row chunks directly to the HTTP response.
  */
 reportsRouter.get('/export', async (req, res) => {
   const parsed = ReportFilterQuerySchema.safeParse(req.query);
@@ -119,36 +127,35 @@ reportsRouter.get('/export', async (req, res) => {
   }
 
   try {
-    const fullData = await executeReportQuery(query, true, role);
+    const streamInput = await prepareReportStreamExport(query, role);
     const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const brgySlug = query.barangayGeoCode === 'ALL' ? 'AllBarangays' : query.barangayGeoCode;
     const baseFilename = `CBMS_${query.surveyYear}_${query.reportType}_SanJose_${brgySlug}_${dateStamp}`;
 
+    res.setHeader('X-CBMS-Total-Matching', String(streamInput.summary.totalMatchingRows));
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-CBMS-Total-Matching');
+
     if (query.format === 'csv') {
-      const csvString = await generateCsvReportString(fullData, query, role);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="${baseFilename}.csv"`,
-      );
-      res.status(200).send(csvString);
+      res.setHeader('Content-Disposition', `attachment; filename="${baseFilename}.csv"`);
+      await streamCsvReportToStream(streamInput, res);
       return;
     }
 
-    const xlsxBuffer = await generateExcelReportBuffer(fullData, query, role);
     res.setHeader(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     );
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${baseFilename}.xlsx"`,
-    );
-    res.status(200).send(xlsxBuffer);
+    res.setHeader('Content-Disposition', `attachment; filename="${baseFilename}.xlsx"`);
+    await streamExcelReportToStream(streamInput, res);
   } catch (err) {
-    res.status(500).json({
-      error: 'Failed to export CBMS report file',
-      message: err instanceof Error ? err.message : 'Unknown error',
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'Failed to export CBMS report file',
+        message: err instanceof Error ? err.message : 'Unknown error',
+      });
+    } else {
+      res.end();
+    }
   }
 });

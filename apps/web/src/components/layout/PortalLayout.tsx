@@ -67,9 +67,9 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ children }) => {
   } = useMapFilterStore();
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 print:block print:h-auto print:w-auto print:overflow-visible">
       {/* Left Portal Navigation Sidebar */}
-      <aside className="flex w-64 shrink-0 flex-col justify-between border-r border-slate-800 bg-slate-900/95 p-4">
+      <aside className="flex w-64 shrink-0 flex-col justify-between border-r border-slate-800 bg-slate-900/95 p-4 print:hidden">
         <div>
           {/* LGU Brand Header */}
           <div className="mb-6 flex items-center gap-3 border-b border-slate-800 pb-4">
@@ -152,9 +152,9 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ children }) => {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div className="flex flex-1 flex-col overflow-hidden print:block print:overflow-visible">
         {/* Top Portal Header */}
-        <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/90 px-6 py-3">
+        <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/90 px-6 py-3 print:hidden">
           <div>
             <h2 className="text-base font-bold text-white">
               {PORTAL_NAV_ITEMS.find((i) => i.id === activePage)?.label ??
@@ -194,7 +194,7 @@ export const PortalLayout: React.FC<PortalLayoutProps> = ({ children }) => {
         </header>
 
         {/* Scrollable Page Content */}
-        <main className="flex-1 overflow-y-auto p-6">{children}</main>
+        <main className="flex-1 overflow-y-auto p-6 print:overflow-visible print:p-0">{children}</main>
         <CbmsAiAssistantDrawer />
       </div>
     </div>

@@ -47,32 +47,45 @@ export const DEMO_LGU_ACCOUNTS: readonly LguUserAccount[] = [
 ] as const;
 
 interface AuthState {
+  accounts: readonly LguUserAccount[];
   currentUser: LguUserAccount | null;
+  setAccounts: (accounts: readonly LguUserAccount[]) => void;
   loginAsRole: (role: UserRole) => void;
   loginWithEmail: (email: string) => boolean;
   logout: () => void;
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   // Default logged in as Municipal Admin so existing session loads seamlessly; Logout takes user to LoginPage
+  accounts: DEMO_LGU_ACCOUNTS,
   currentUser: DEMO_LGU_ACCOUNTS[0]!,
+  setAccounts: (accounts) => {
+    const prevUser = get().currentUser;
+    const nextCurrent = prevUser
+      ? (accounts.find((a) => a.id === prevUser.id) ??
+        accounts.find((a) => a.role === prevUser.role) ??
+        prevUser)
+      : null;
+    set({ accounts, currentUser: nextCurrent });
+  },
   loginAsRole: (role) => {
-    const account =
-      DEMO_LGU_ACCOUNTS.find((a) => a.role === role) ?? DEMO_LGU_ACCOUNTS[0]!;
+    const list = get().accounts;
+    const account = list.find((a) => a.role === role) ?? list[0] ?? DEMO_LGU_ACCOUNTS[0]!;
     useMapFilterStore.getState().setActiveRole(account.role);
     set({ currentUser: account });
   },
   loginWithEmail: (email) => {
+    const list = get().accounts;
     const clean = email.trim().toLowerCase();
     const matched =
-      DEMO_LGU_ACCOUNTS.find((a) => a.email.toLowerCase() === clean) ??
+      list.find((a) => a.email.toLowerCase() === clean) ??
       (clean.includes("stat")
-        ? DEMO_LGU_ACCOUNTS[1]
+        ? list.find((a) => a.role === "MUNICIPAL_STATISTICIAN")
         : clean.includes("mpdc")
-          ? DEMO_LGU_ACCOUNTS[2]
+          ? list.find((a) => a.role === "MPDC")
           : clean.includes("staff")
-            ? DEMO_LGU_ACCOUNTS[3]
-            : DEMO_LGU_ACCOUNTS[0]);
+            ? list.find((a) => a.role === "STAFF")
+            : list[0]);
     if (!matched) return false;
     useMapFilterStore.getState().setActiveRole(matched.role);
     set({ currentUser: matched });

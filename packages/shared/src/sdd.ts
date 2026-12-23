@@ -21,6 +21,11 @@ export interface SexDisaggregatedCount {
 
 export type AgeSexCohortId = '0_4' | '5_14' | '15_24' | '25_59' | '60_plus';
 
+export type AgeCohortScope =
+  | 'ALL_POPULATION'
+  | 'MATCHING_HOUSEHOLDS'
+  | 'PER_MEMBER_INDICATOR';
+
 export interface AgeSexCohortMeta {
   id: AgeSexCohortId;
   label: string;
@@ -36,6 +41,51 @@ export const AGE_SEX_COHORTS: readonly AgeSexCohortMeta[] = [
   { id: '25_59', label: '25–59 (Working Age)', shortLabel: '25–59', minAge: 25, maxAge: 59 },
   { id: '60_plus', label: '60+ (Senior Citizens)', shortLabel: '60+', minAge: 60, maxAge: null },
 ] as const;
+
+/**
+ * Canonical map of CBMS indicators whose official PSA definition is strictly age-bounded.
+ * For these indicators, zero-count / out-of-range age brackets are omitted in Age-Sex tables & graphs.
+ */
+export const AGE_BOUNDED_COHORT_MAP: Readonly<Record<string, readonly AgeSexCohortId[]>> = {
+  senior_citizen: ['60_plus'],
+  adult_18_plus: ['15_24', '25_59', '60_plus'],
+  children_under_5: ['0_4'],
+  youth_school_age: ['5_14', '15_24'],
+  out_of_school_youth: ['5_14', '15_24'],
+  non_literate: ['5_14', '15_24', '25_59', '60_plus'],
+};
+
+export function isAgeBoundedIndicator(indicatorId?: string | null): boolean {
+  if (!indicatorId) return false;
+  return Object.prototype.hasOwnProperty.call(AGE_BOUNDED_COHORT_MAP, indicatorId);
+}
+
+/**
+ * Returns the displayable age cohorts for a given indicator or scope.
+ * - For age-bounded indicators (e.g., Senior Citizen 60+, OSY 6–24, Children <5):
+ *   omits zero-count / out-of-range age brackets, falling back to the indicator's applicable
+ *   bracket(s) if all counts are zero so empty-data tables still render cleanly.
+ * - For non-age-bounded indicators (e.g., PWD, Solo Parent, Fisherfolk) or full/household scopes:
+ *   returns all 5 standard PSA age brackets (0–4 through 60+).
+ */
+export function getDisplayAgeCohorts(
+  cohorts: Record<AgeSexCohortId, SexDisaggregatedCount>,
+  indicatorId?: string | null,
+): Array<{ meta: AgeSexCohortMeta; sdd: SexDisaggregatedCount }> {
+  const allEntries = AGE_SEX_COHORTS.map((meta) => ({
+    meta,
+    sdd: cohorts[meta.id] ?? createSddCount(0, 0, 0),
+  }));
+
+  if (!indicatorId || !isAgeBoundedIndicator(indicatorId)) {
+    return allEntries;
+  }
+
+  const allowedSet = new Set<AgeSexCohortId>(AGE_BOUNDED_COHORT_MAP[indicatorId] ?? []);
+  const applicable = allEntries.filter((e) => allowedSet.has(e.meta.id));
+  const nonZero = applicable.filter((e) => e.sdd.total > 0);
+  return nonZero.length > 0 ? nonZero : applicable;
+}
 
 export const ZERO_SDD_COUNT: Readonly<SexDisaggregatedCount> = Object.freeze({
   male: 0,

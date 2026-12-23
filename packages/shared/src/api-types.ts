@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { UserRoleSchema, type ReportTypeId } from './rbac.js';
 import { REPORT_INDICATOR_MAP, type ReportIndicatorId } from './cbms-dictionary.js';
 import type {
+  AgeCohortScope,
   AgeSexCohortId,
   MemberSexLabel,
   SexDisaggregatedCount,
@@ -188,6 +189,7 @@ export type ReportFilterQuery = z.infer<typeof ReportFilterQuerySchema>;
 
 export interface BarangayMemberSddBreakdown {
   population: SexDisaggregatedCount;
+  matchingHouseholdResidents?: SexDisaggregatedCount;
   ageCohorts: Record<AgeSexCohortId, SexDisaggregatedCount>;
   outOfSchoolYouth: SexDisaggregatedCount;
   attendingSchool: SexDisaggregatedCount;
@@ -203,6 +205,9 @@ export interface BarangayMemberSddBreakdown {
   underemployed: SexDisaggregatedCount;
   ofw: SexDisaggregatedCount;
   indicatorSdd: Partial<Record<ReportIndicatorId, SexDisaggregatedCount>>;
+  indicatorAgeCohorts?: Partial<
+    Record<ReportIndicatorId, Record<AgeSexCohortId, SexDisaggregatedCount>>
+  >;
 }
 
 export interface BarangayAggregatedReportRow {
@@ -320,6 +325,7 @@ export interface MemberReportRosterRow {
 
 export interface ReportSummarySddTotals {
   population: SexDisaggregatedCount;
+  matchingHouseholdResidents?: SexDisaggregatedCount;
   sexRatio: number | null;
   hasUnspecifiedSex: boolean;
   outOfSchoolYouth: SexDisaggregatedCount;
@@ -329,7 +335,12 @@ export interface ReportSummarySddTotals {
   fisherfolk: SexDisaggregatedCount;
   farmer: SexDisaggregatedCount;
   unemployed: SexDisaggregatedCount;
+  ageCohortScope?: AgeCohortScope;
   ageCohorts?: Record<AgeSexCohortId, SexDisaggregatedCount>;
+  indicatorSdd?: Partial<Record<ReportIndicatorId, SexDisaggregatedCount>>;
+  indicatorAgeCohorts?: Partial<
+    Record<ReportIndicatorId, Record<AgeSexCohortId, SexDisaggregatedCount>>
+  >;
 }
 
 export interface ReportPreviewSummary {
@@ -349,6 +360,7 @@ export interface ReportPreviewSummary {
   totalOutOfSchoolYouth: number;
   totalSeniorCitizens: number;
   totalPwdMembers: number;
+  criteriaMatchCounts?: Partial<Record<ReportIndicatorId, number>>;
   sddTotals?: ReportSummarySddTotals;
   prunedHouseholdTablesJoined: string[];
   prunedMemberTablesJoined: string[];

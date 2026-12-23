@@ -1,13 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CBMS_REPORT_DIMENSIONS,
   CBMS_REPORT_INDICATORS,
   REPORT_INDICATOR_MAP,
   canAccessMemberData,
   canExportReportType,
-  computeSexRatio,
-  createSddCount,
   hasFullDataAccess,
   type BarangayAggregatedReportRow,
   type CbmsReportDimensionId,
@@ -18,10 +16,8 @@ import {
   type ReportIndicatorId,
   type ReportPreviewResponse,
   type ReportTypeId,
-  type SexDisaggregatedCount,
   type SexFilterMode,
 } from '@cbms/shared';
-import { SddInlineSplit } from '../components/dashboard/SddInlineSplit';
 import {
   AlertTriangle,
   Building2,
@@ -41,8 +37,51 @@ import {
   Users,
 } from 'lucide-react';
 import { useMapFilterStore } from '../store/useMapFilterStore';
+import { useAuthStore } from '../store/useAuthStore';
+import { ReportPreviewSection } from '../components/reports/ReportPreviewSection';
+import { PrintableBarangaySummaryReport } from '../components/reports/PrintableBarangaySummaryReport';
+import {
+  LGU_FOOTER_ASSET_URL,
+  LGU_SEAL_ASSET_URL,
+} from '../components/reports/LguReportChrome';
+import {
+  buildPrintReportModel,
+  shouldIncludeSearchInBarangayPrint,
+} from '../utils/printReportModel';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api/v1';
+const PREVIEW_PAGE_SIZE = 100;
+
+function preloadImageUrl(url: string, timeoutMs = 1500): Promise<void> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    img.onload = () => {
+      window.clearTimeout(timer);
+      finish();
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      finish();
+    };
+    img.src = url;
+  });
+}
+
+function extractDownloadFilename(
+  contentDisposition: string | null,
+  fallback: string,
+): string {
+  if (!contentDisposition) return fallback;
+  const match = /filename="?([^";\n]+)"?/i.exec(contentDisposition);
+  return match?.[1]?.trim() || fallback;
+}
 
 const SAN_JOSE_BARANGAY_OPTIONS = [
   { code: 'ALL', name: 'All 12 Barangays (Municipality of San Jose)' },
@@ -160,6 +199,8 @@ export const ReportGeneratorPage: React.FC = () => {
     dataRefreshVersion,
     setSurveyYear,
   } = useMapFilterStore();
+  const accounts = useAuthStore((s) => s.accounts);
+  const queryClient = useQueryClient();
 
   const fullAccess = hasFullDataAccess(activeRole);
   const canViewMembers = canAccessMemberData(activeRole);
@@ -180,10 +221,41 @@ export const ReportGeneratorPage: React.FC = () => {
   const [isExportingFormat, setIsExportingFormat] = useState<ReportExportFormat | null>(
     null,
   );
+  const [isPreparingPrint, setIsPreparingPrint] = useState<boolean>(false);
+  const [printSummaryData, setPrintSummaryData] =
+    useState<ReportPreviewResponse | null>(null);
   const [exportStatusMsg, setExportStatusMsg] = useState<string | null>(null);
   const [exportErrorMsg, setExportErrorMsg] = useState<string | null>(null);
+  const [page, setPage] = useState<number>(1);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const printAbortRef = useRef<AbortController | null>(null);
 
-  // Enforce tiered RBAC: if role switches to STAFF while viewing HOUSEHOLD_ROSTER or MEMBER_ROSTER,
+  // Abort any in-flight export or print summary fetch cleanly on unmount
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      printAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Reset pagination and clear cached roster-mode print snapshot whenever filters or scope change
+  useEffect(() => {
+    setPage(1);
+    setPrintSummaryData(null);
+  }, [
+    surveyYear,
+    reportType,
+    barangayGeoCode,
+    selectedCriteria,
+    matchMode,
+    sexFilter,
+    waiverOnly,
+    searchKeyword,
+    activeRole,
+    dataRefreshVersion,
+  ]);
+
+  // Enforce tiered RBAC: if role switches to STAFF while viewing MEMBER_ROSTER,
   // automatically switch to BARANGAY_SUMMARY (Aggregated Report)
   useEffect(() => {
     if (!canExportReportType(activeRole, reportType)) {
@@ -207,7 +279,7 @@ export const ReportGeneratorPage: React.FC = () => {
     }
   };
 
-  const queryParamsString = useMemo(() => {
+  const baseFilterParamsString = useMemo(() => {
     const params = new URLSearchParams();
     params.set('surveyYear', String(surveyYear));
     params.set('reportType', reportType);
@@ -225,7 +297,6 @@ export const ReportGeneratorPage: React.FC = () => {
     if (searchKeyword.trim()) {
       params.set('search', searchKeyword.trim());
     }
-    params.set('limit', '100');
     return params.toString();
   }, [
     surveyYear,
@@ -237,6 +308,15 @@ export const ReportGeneratorPage: React.FC = () => {
     waiverOnly,
     searchKeyword,
   ]);
+
+  const queryParamsString = useMemo(() => {
+    const params = new URLSearchParams(baseFilterParamsString);
+    params.set('limit', String(PREVIEW_PAGE_SIZE));
+    if (reportType !== 'BARANGAY_SUMMARY' && page > 1) {
+      params.set('offset', String((page - 1) * PREVIEW_PAGE_SIZE));
+    }
+    return params.toString();
+  }, [baseFilterParamsString, reportType, page]);
 
   const previewQuery = useQuery<ReportPreviewResponse>({
     queryKey: [
@@ -275,10 +355,15 @@ export const ReportGeneratorPage: React.FC = () => {
       return;
     }
 
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
     setIsExportingFormat(format);
     try {
-      const exportUrl = `${API_BASE}/reports/export?${queryParamsString}&format=${format}`;
+      const exportUrl = `${API_BASE}/reports/export?${baseFilterParamsString}&format=${format}`;
       const res = await fetch(exportUrl, {
+        signal: controller.signal,
         headers: {
           'x-cbms-role': activeRole,
         },
@@ -294,7 +379,15 @@ export const ReportGeneratorPage: React.FC = () => {
       const blob = await res.blob();
       const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
       const brgySlug = barangayGeoCode === 'ALL' ? 'AllBarangays' : barangayGeoCode;
-      const fileName = `CBMS_${surveyYear}_${reportType}_SanJose_${brgySlug}_${dateStamp}.${format}`;
+      const fallbackName = `CBMS_${surveyYear}_${reportType}_SanJose_${brgySlug}_${dateStamp}.${format}`;
+      const fileName = extractDownloadFilename(
+        res.headers.get('Content-Disposition'),
+        fallbackName,
+      );
+      const totalExportedHeader = res.headers.get('X-CBMS-Total-Matching');
+      const rowCountSuffix = totalExportedHeader
+        ? ` • ${Number(totalExportedHeader).toLocaleString()} matching record(s)`
+        : '';
 
       const objectUrl = window.URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -306,14 +399,180 @@ export const ReportGeneratorPage: React.FC = () => {
       window.URL.revokeObjectURL(objectUrl);
 
       setExportStatusMsg(
-        `Exported ${fileName} (${selectedCriteria.length} CBMS dimension filter${selectedCriteria.length === 1 ? '' : 's'} applied).`,
+        `Exported ${fileName} (${selectedCriteria.length} CBMS filter${selectedCriteria.length === 1 ? '' : 's'} applied${rowCountSuffix}).`,
       );
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       setExportErrorMsg(
         err instanceof Error ? err.message : 'Failed to download report file',
       );
     } finally {
       setIsExportingFormat(null);
+    }
+  };
+
+  const barangaySearchResolution = useMemo(
+    () =>
+      shouldIncludeSearchInBarangayPrint(
+        reportType,
+        searchKeyword,
+        SAN_JOSE_BARANGAY_OPTIONS,
+      ),
+    [reportType, searchKeyword],
+  );
+
+  const printBarangayParamsString = useMemo(() => {
+    const params = new URLSearchParams();
+    params.set('surveyYear', String(surveyYear));
+    params.set('reportType', 'BARANGAY_SUMMARY');
+    params.set('barangayGeoCode', barangayGeoCode);
+    if (selectedCriteria.length > 0) {
+      params.set('criteria', selectedCriteria.join(','));
+    }
+    params.set('matchMode', matchMode);
+    if (sexFilter !== 'ALL') {
+      params.set('sexFilter', sexFilter);
+    }
+    if (waiverOnly) {
+      params.set('waiverOnly', 'true');
+    }
+    if (barangaySearchResolution.effectiveSearch) {
+      params.set('search', barangaySearchResolution.effectiveSearch);
+    }
+    params.set('limit', String(PREVIEW_PAGE_SIZE));
+    return params.toString();
+  }, [
+    surveyYear,
+    barangayGeoCode,
+    selectedCriteria,
+    matchMode,
+    sexFilter,
+    waiverOnly,
+    barangaySearchResolution.effectiveSearch,
+  ]);
+
+  const barangayScopeLabel = useMemo(
+    () =>
+      SAN_JOSE_BARANGAY_OPTIONS.find((b) => b.code === barangayGeoCode)?.name ??
+      barangayGeoCode,
+    [barangayGeoCode],
+  );
+
+  const effectivePrintResponse: ReportPreviewResponse | null = useMemo(() => {
+    if (
+      reportType === 'BARANGAY_SUMMARY' &&
+      previewQuery.data?.barangayRows !== undefined
+    ) {
+      return previewQuery.data;
+    }
+    return printSummaryData;
+  }, [reportType, previewQuery.data, printSummaryData]);
+
+  const printReportModel = useMemo(() => {
+    if (!effectivePrintResponse) return null;
+    return buildPrintReportModel({
+      data: effectivePrintResponse,
+      sourceReportType: reportType,
+      activeRole,
+      barangayScopeLabel,
+      selectedCriteria,
+      matchMode,
+      sexFilter,
+      waiverOnly,
+      omittedRosterSearch: barangaySearchResolution.omittedRosterSearch,
+      accounts,
+    });
+  }, [
+    effectivePrintResponse,
+    reportType,
+    activeRole,
+    barangayScopeLabel,
+    selectedCriteria,
+    matchMode,
+    sexFilter,
+    waiverOnly,
+    barangaySearchResolution.omittedRosterSearch,
+    accounts,
+  ]);
+
+  const handlePrintBarangaySummary = async () => {
+    setExportErrorMsg(null);
+    printAbortRef.current?.abort();
+    const controller = new AbortController();
+    printAbortRef.current = controller;
+
+    setIsPreparingPrint(true);
+    try {
+      let summaryPayload: ReportPreviewResponse;
+      if (
+        reportType === 'BARANGAY_SUMMARY' &&
+        previewQuery.data?.barangayRows !== undefined &&
+        !previewQuery.isFetching
+      ) {
+        summaryPayload = previewQuery.data;
+      } else {
+        summaryPayload = await queryClient.fetchQuery<ReportPreviewResponse>({
+          queryKey: [
+            'cbms-report-preview',
+            printBarangayParamsString,
+            activeRole,
+            dataRefreshVersion,
+          ],
+          queryFn: async () => {
+            const res = await fetch(
+              `${API_BASE}/reports/preview?${printBarangayParamsString}`,
+              {
+                signal: controller.signal,
+                headers: {
+                  'x-cbms-role': activeRole,
+                },
+              },
+            );
+            if (!res.ok) {
+              const errBody = await res.json().catch(() => ({}));
+              throw new Error(
+                errBody.message ||
+                  errBody.error ||
+                  'Failed to load aggregated barangay summary for printing',
+              );
+            }
+            return res.json();
+          },
+          staleTime: 15_000,
+        });
+      }
+
+      if (controller.signal.aborted) return;
+      setPrintSummaryData(summaryPayload);
+
+      // Ensure official LGU seal & footer assets are decoded before opening Print / Save-as-PDF
+      await Promise.all([
+        preloadImageUrl(LGU_SEAL_ASSET_URL),
+        preloadImageUrl(LGU_FOOTER_ASSET_URL),
+      ]);
+      if (controller.signal.aborted) return;
+
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => resolve());
+        });
+      });
+      if (controller.signal.aborted) return;
+
+      window.print();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setExportErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Failed to prepare aggregated barangay summary for printing',
+      );
+    } finally {
+      setIsPreparingPrint(false);
     }
   };
 
@@ -337,8 +596,6 @@ export const ReportGeneratorPage: React.FC = () => {
   }, [activeDimensionTab, indicatorSearch]);
 
   const summary = previewQuery.data?.summary;
-  const sddTotals = summary?.sddTotals;
-  const showUnspecCol = Boolean(sddTotals?.hasUnspecifiedSex);
   const barangayRows: BarangayAggregatedReportRow[] =
     previewQuery.data?.barangayRows ?? [];
   const householdRows: HouseholdReportRosterRow[] =
@@ -346,15 +603,12 @@ export const ReportGeneratorPage: React.FC = () => {
   const memberRows: MemberReportRosterRow[] =
     previewQuery.data?.memberRows ?? [];
 
-  const getBrgySdd = (
-    row: BarangayAggregatedReportRow,
-    sdd: SexDisaggregatedCount | undefined,
-    fallbackTotal: number,
-  ): SexDisaggregatedCount =>
-    sdd ?? createSddCount(0, 0, Math.max(0, fallbackTotal));
-
   return (
-    <div className="mx-auto max-w-7xl space-y-6 pb-10">
+    <>
+      {printReportModel && (
+        <PrintableBarangaySummaryReport model={printReportModel} />
+      )}
+      <div className="mx-auto max-w-7xl space-y-6 pb-10 print:hidden">
       {/* Top Hero Header & Tiered RBAC Status Banner */}
       <div className="rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 via-slate-900 to-sky-950/60 p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -409,7 +663,7 @@ export const ReportGeneratorPage: React.FC = () => {
           </div>
 
           {/* Primary Export & Print Action Buttons */}
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 print:hidden">
             <button
               type="button"
               onClick={() => handleExportDownload('xlsx')}
@@ -440,18 +694,20 @@ export const ReportGeneratorPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => window.print()}
-              className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800/90 px-3.5 py-2.5 text-xs font-semibold text-slate-200 transition hover:border-slate-600 hover:bg-slate-800"
+              onClick={() => void handlePrintBarangaySummary()}
+              disabled={isPreparingPrint}
+              title="Print / Save as PDF — Official A4 Portrait Aggregated Barangay Summary (Tables, SDD & Vector Graphs)"
+              className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800/90 px-3.5 py-2.5 text-xs font-semibold text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 disabled:opacity-50"
             >
               <Printer className="h-4 w-4 text-slate-300" />
-              <span>Print / PDF</span>
+              <span>{isPreparingPrint ? 'Preparing Print...' : 'Print / PDF'}</span>
             </button>
           </div>
         </div>
 
         {/* Role Notice for STAFF */}
         {!fullAccess && (
-          <div className="mt-4 flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+          <div className="mt-4 flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 print:hidden">
             <ShieldCheck className="h-4 w-4 shrink-0 text-amber-400" />
             <div>
               <strong>RA 10173 Data Privacy Tiered Access (STAFF Role):</strong> You are
@@ -467,14 +723,14 @@ export const ReportGeneratorPage: React.FC = () => {
         )}
 
         {exportStatusMsg && (
-          <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300 print:hidden">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>{exportStatusMsg}</span>
           </div>
         )}
 
         {exportErrorMsg && (
-          <div className="mt-3 flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300 print:hidden">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
             <span>{exportErrorMsg}</span>
           </div>
@@ -482,7 +738,7 @@ export const ReportGeneratorPage: React.FC = () => {
       </div>
 
       {/* Step 1: Report Granularity / Output Mode Cards */}
-      <div className="grid gap-4 md:grid-cols-3">
+      <div className="grid gap-4 md:grid-cols-3 print:hidden">
         {/* Card 1: Aggregated Barangay & Sectoral Summary (Open to ALL roles including STAFF) */}
         <button
           type="button"
@@ -621,7 +877,7 @@ export const ReportGeneratorPage: React.FC = () => {
       </div>
 
       {/* Step 2: 1-Click LGU Sectoral Report Templates */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 print:hidden">
         <div className="mb-2.5 flex items-center justify-between">
           <div className="flex items-center gap-2 text-xs font-bold text-white">
             <Sparkles className="h-4 w-4 text-amber-400" />
@@ -666,7 +922,7 @@ export const ReportGeneratorPage: React.FC = () => {
       </div>
 
       {/* Step 3: Scope Filters + 8-Dimension CBMS Indicator Catalog */}
-      <div className="grid gap-6 lg:grid-cols-12">
+      <div className="grid gap-6 lg:grid-cols-12 print:hidden">
         {/* Left Column (4 cols): Geographic Scope, Match Logic & Selective Join Telemetry */}
         <div className="space-y-4 lg:col-span-4">
           <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 space-y-4">
@@ -901,7 +1157,7 @@ export const ReportGeneratorPage: React.FC = () => {
                 type="text"
                 value={indicatorSearch}
                 onChange={(e) => setIndicatorSearch(e.target.value)}
-                placeholder="Filter 43 CBMS indicators..."
+                placeholder={`Filter ${CBMS_REPORT_INDICATORS.length} CBMS indicators...`}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500"
               />
             </div>
@@ -1019,712 +1275,22 @@ export const ReportGeneratorPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Step 4: Live Summary KPI Cards for Current Filter Selection (SDD-Compliant) */}
-      {showUnspecCol && sddTotals && (
-        <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-          <div>
-            <strong>SDD Reconciliation Notice:</strong>{' '}
-            <strong>{sddTotals.population.unspecified.toLocaleString()}</strong>{' '}
-            record(s) have missing/unmapped <code className="font-mono">a03_sex</code>{' '}
-            and are shown in dedicated <strong>Unspecified (U)</strong> columns so{' '}
-            <code className="font-mono">Male + Female + Unspecified = Total</code> always
-            reconciles.
-          </div>
-        </div>
-      )}
-
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="text-[11px] text-slate-400">
-            {reportType === 'BARANGAY_SUMMARY'
-              ? 'Matching Households Across Barangays'
-              : reportType === 'HOUSEHOLD_ROSTER'
-                ? 'Matching Households'
-                : 'Matching Individual Members'}
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-white">
-            {(reportType === 'BARANGAY_SUMMARY'
-              ? (summary?.totalHouseholdsCovered ?? 0)
-              : (summary?.totalMatchingRows ?? 0)
-            ).toLocaleString()}
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-sky-400">
-            {sddTotals && sddTotals.population.total > 0 ? (
-              <>
-                <SddInlineSplit sdd={sddTotals.population} showPercentages compact />
-                <span className="text-slate-400">
-                  · Ratio {sddTotals.sexRatio !== null ? `${sddTotals.sexRatio}:100` : 'N/A'}
-                </span>
-              </>
-            ) : selectedCriteria.length === 0 ? (
-              'All Enumerated Records'
-            ) : (
-              `${selectedCriteria.length} CBMS Filter${selectedCriteria.length > 1 ? 's' : ''} (${matchMode.toUpperCase()})`
-            )}
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="text-[11px] text-slate-400">Poor Households</div>
-          <div className="mt-1.5 text-2xl font-bold text-rose-400">
-            {(summary?.totalPoorHouseholds ?? 0).toLocaleString()}
-          </div>
-          <div className="mt-1 text-[10px] text-slate-400">
-            Household-Level · Col 306 (poor = 1)
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="text-[11px] text-slate-400">4Ps Beneficiaries</div>
-          <div className="mt-1.5 text-2xl font-bold text-emerald-400">
-            {(summary?.totalFourPsHouseholds ?? 0).toLocaleString()}
-          </div>
-          <div className="mt-1 text-[10px] text-slate-400">
-            Household-Level · Sec M (m05_a_4ps = 1)
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="text-[11px] text-slate-400">
-            Out-of-School Youth (OSY)
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-amber-400">
-            {(summary?.totalOutOfSchoolYouth ?? 0).toLocaleString()}
-          </div>
-          <div className="mt-1 text-[10px] text-slate-400">
-            {sddTotals && sddTotals.outOfSchoolYouth.total > 0 ? (
-              <SddInlineSplit sdd={sddTotals.outOfSchoolYouth} showPercentages compact />
-            ) : (
-              'Section D (Age 6–24 Not in School)'
-            )}
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="text-[11px] text-slate-400">
-            Senior Citizens / PWDs
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-indigo-400">
-            {(summary?.totalSeniorCitizens ?? 0).toLocaleString()} /{' '}
-            {(summary?.totalPwdMembers ?? 0).toLocaleString()}
-          </div>
-          <div className="mt-1 space-y-0.5 text-[10px] text-slate-400">
-            {sddTotals &&
-            (sddTotals.seniorCitizens.total > 0 || sddTotals.pwd.total > 0) ? (
-              <>
-                <div className="flex items-center gap-1">
-                  <span>Sr:</span>
-                  <SddInlineSplit sdd={sddTotals.seniorCitizens} compact />
-                </div>
-                <div className="flex items-center gap-1">
-                  <span>PWD:</span>
-                  <SddInlineSplit sdd={sddTotals.pwd} compact />
-                </div>
-              </>
-            ) : (
-              'Sections A & B (a05_age ≥ 60 / b10_pwd = 1)'
-            )}
-          </div>
-        </div>
+      <ReportPreviewSection
+        reportType={reportType}
+        selectedCriteria={selectedCriteria}
+        matchMode={matchMode}
+        waiverOnly={waiverOnly}
+        canViewMembers={canViewMembers}
+        summary={summary}
+        barangayRows={barangayRows}
+        householdRows={householdRows}
+        memberRows={memberRows}
+        page={page}
+        pageSize={PREVIEW_PAGE_SIZE}
+        onPageChange={setPage}
+        isFetching={previewQuery.isFetching}
+      />
       </div>
-
-      {/* Step 5: Live Report Preview Table */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-bold text-white">
-              Live Report Preview —{' '}
-              {reportType === 'BARANGAY_SUMMARY'
-                ? 'Aggregated Barangay & Sectoral Summary Matrix'
-                : reportType === 'HOUSEHOLD_ROSTER'
-                  ? 'Filtered Household Beneficiary Roster'
-                  : 'Filtered Individual Member Roster'}
-            </h2>
-            <p className="text-xs text-slate-400">
-              Showing preview of columns that will be written to your Excel (
-              <code className="text-emerald-300">.xlsx</code>) or CSV (
-              <code className="text-sky-300">.csv</code>) download.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 text-xs">
-            <span className="rounded-lg bg-slate-800 px-2.5 py-1 font-mono text-[11px] text-slate-300">
-              {reportType === 'BARANGAY_SUMMARY'
-                ? `${barangayRows.length} Barangay Rows`
-                : reportType === 'HOUSEHOLD_ROSTER'
-                  ? `Showing ${householdRows.length} of ${summary?.totalMatchingRows ?? 0} Households`
-                  : `Showing ${memberRows.length} of ${summary?.totalMatchingRows ?? 0} Members`}
-            </span>
-          </div>
-        </div>
-
-        {/* Table 1: BARANGAY_SUMMARY (SDD-Compliant, Accessible to ALL roles including STAFF) */}
-        {reportType === 'BARANGAY_SUMMARY' && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800/80 text-[10px] uppercase tracking-wider text-slate-400">
-                  <th rowSpan={2} className="pb-2 pr-3 align-bottom">
-                    Barangay (PSGC)
-                  </th>
-                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom">
-                    Total HH
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 5 : 4}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-sky-300"
-                  >
-                    Population (SDD · Sec A)
-                  </th>
-                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom text-sky-300">
-                    Matching HH
-                  </th>
-                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom text-rose-300">
-                    Poor HH (%)
-                  </th>
-                  <th rowSpan={2} className="pb-2 px-2 text-right align-bottom text-emerald-300">
-                    4Ps HH
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 4 : 3}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-amber-300"
-                  >
-                    OSY (6–24)
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 4 : 3}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-indigo-300"
-                  >
-                    Seniors (60+)
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 4 : 3}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-purple-300"
-                  >
-                    PWD
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 4 : 3}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-pink-300"
-                  >
-                    Solo Parents
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 4 : 3}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-cyan-300"
-                  >
-                    Fisherfolk
-                  </th>
-                  <th
-                    colSpan={showUnspecCol ? 4 : 3}
-                    className="border-b border-slate-800 pb-1.5 px-2 text-center text-emerald-300"
-                  >
-                    Farmers
-                  </th>
-                  {selectedCriteria.map((cId) => {
-                    const meta = REPORT_INDICATOR_MAP.get(cId);
-                    if (meta?.level === 'MEMBER') {
-                      return (
-                        <th
-                          key={cId}
-                          colSpan={showUnspecCol ? 4 : 3}
-                          className="border-b border-slate-800 pb-1.5 px-2 text-center text-sky-300"
-                        >
-                          [Filter] {meta.shortLabel}
-                        </th>
-                      );
-                    }
-                    return (
-                      <th
-                        key={cId}
-                        rowSpan={2}
-                        className="pb-2 pl-2 text-right align-bottom text-sky-300"
-                      >
-                        [Filter] {meta?.shortLabel ?? cId} (HH)
-                      </th>
-                    );
-                  })}
-                </tr>
-                <tr className="border-b border-slate-800 text-[10px] text-slate-400">
-                  {/* Population sub-headers */}
-                  <th className="py-1.5 px-1.5 text-right">Tot</th>
-                  <th className="py-1.5 px-1.5 text-right text-sky-400">M</th>
-                  <th className="py-1.5 px-1.5 text-right text-pink-400">F</th>
-                  {showUnspecCol && (
-                    <th className="py-1.5 px-1.5 text-right text-amber-300">U</th>
-                  )}
-                  <th className="py-1.5 px-1.5 text-right">Ratio</th>
-                  {/* Core Member Indicator sub-headers (6 groups) */}
-                  {['osy', 'sr', 'pwd', 'solo', 'fish', 'farm'].map((grp) => (
-                    <React.Fragment key={grp}>
-                      <th className="py-1.5 px-1.5 text-right">Tot</th>
-                      <th className="py-1.5 px-1.5 text-right text-sky-400">M</th>
-                      <th className="py-1.5 px-1.5 text-right text-pink-400">F</th>
-                      {showUnspecCol && (
-                        <th className="py-1.5 px-1.5 text-right text-amber-300">U</th>
-                      )}
-                    </React.Fragment>
-                  ))}
-                  {/* Dynamic MEMBER-level filter sub-headers */}
-                  {selectedCriteria.map((cId) => {
-                    const meta = REPORT_INDICATOR_MAP.get(cId);
-                    if (meta?.level !== 'MEMBER') return null;
-                    return (
-                      <React.Fragment key={`sub-${cId}`}>
-                        <th className="py-1.5 px-1.5 text-right">Tot</th>
-                        <th className="py-1.5 px-1.5 text-right text-sky-400">M</th>
-                        <th className="py-1.5 px-1.5 text-right text-pink-400">F</th>
-                        {showUnspecCol && (
-                          <th className="py-1.5 px-1.5 text-right text-amber-300">U</th>
-                        )}
-                      </React.Fragment>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {barangayRows.map((r) => {
-                  const pop =
-                    r.memberSdd?.population ??
-                    createSddCount(
-                      r.totalMales,
-                      r.totalFemales,
-                      r.totalUnspecifiedSex ?? 0,
-                    );
-                  const sr =
-                    r.sexRatio ?? computeSexRatio(pop.male, pop.female);
-                  const osy = getBrgySdd(
-                    r,
-                    r.memberSdd?.outOfSchoolYouth,
-                    r.outOfSchoolYouthCount,
-                  );
-                  const senior = getBrgySdd(
-                    r,
-                    r.memberSdd?.seniorCitizens,
-                    r.seniorCitizensCount,
-                  );
-                  const pwd = getBrgySdd(r, r.memberSdd?.pwd, r.pwdCount);
-                  const solo = getBrgySdd(
-                    r,
-                    r.memberSdd?.soloParents,
-                    r.soloParentCount,
-                  );
-                  const fish = getBrgySdd(
-                    r,
-                    r.memberSdd?.fisherfolk,
-                    r.fisherfolkCount,
-                  );
-                  const farm = getBrgySdd(r, r.memberSdd?.farmer, r.farmerCount);
-
-                  const renderSddCells = (
-                    keyPrefix: string,
-                    sdd: SexDisaggregatedCount,
-                    totalColor = 'text-slate-200',
-                  ) => (
-                    <React.Fragment key={keyPrefix}>
-                      <td
-                        className={`py-2 px-1.5 text-right font-mono font-semibold ${totalColor}`}
-                      >
-                        {sdd.total.toLocaleString()}
-                      </td>
-                      <td className="py-2 px-1.5 text-right font-mono text-sky-300">
-                        {sdd.male.toLocaleString()}
-                      </td>
-                      <td className="py-2 px-1.5 text-right font-mono text-pink-300">
-                        {sdd.female.toLocaleString()}
-                      </td>
-                      {showUnspecCol && (
-                        <td className="py-2 px-1.5 text-right font-mono text-amber-300">
-                          {sdd.unspecified.toLocaleString()}
-                        </td>
-                      )}
-                    </React.Fragment>
-                  );
-
-                  return (
-                    <tr key={r.barangayGeoCode} className="hover:bg-slate-800/40">
-                      <td className="py-2 pr-3 whitespace-nowrap">
-                        <span className="font-semibold text-white">
-                          Brgy. {r.barangayName}
-                        </span>
-                        <span className="ml-1.5 font-mono text-[10px] text-slate-500">
-                          {r.barangayGeoCode}
-                        </span>
-                      </td>
-                      <td className="py-2 px-2 text-right font-mono text-slate-200">
-                        {r.totalHouseholds.toLocaleString()}
-                      </td>
-                      {renderSddCells(`${r.barangayGeoCode}-pop`, pop)}
-                      <td className="py-2 px-1.5 text-right font-mono text-slate-300">
-                        {sr !== null ? sr.toFixed(1) : 'N/A'}
-                      </td>
-                      <td className="py-2 px-2 text-right font-mono font-bold text-sky-400 whitespace-nowrap">
-                        {r.matchingHouseholds.toLocaleString()} ({r.matchingRate}%)
-                      </td>
-                      <td className="py-2 px-2 text-right font-mono text-rose-400 whitespace-nowrap">
-                        {r.poorHouseholds.toLocaleString()} ({r.poorRate}%)
-                      </td>
-                      <td className="py-2 px-2 text-right font-mono text-emerald-400">
-                        {r.fourPsHouseholds.toLocaleString()}
-                      </td>
-                      {renderSddCells(`${r.barangayGeoCode}-osy`, osy, 'text-amber-300')}
-                      {renderSddCells(`${r.barangayGeoCode}-sr`, senior, 'text-indigo-300')}
-                      {renderSddCells(`${r.barangayGeoCode}-pwd`, pwd, 'text-purple-300')}
-                      {renderSddCells(`${r.barangayGeoCode}-solo`, solo, 'text-pink-300')}
-                      {renderSddCells(`${r.barangayGeoCode}-fish`, fish, 'text-cyan-300')}
-                      {renderSddCells(`${r.barangayGeoCode}-farm`, farm, 'text-emerald-300')}
-                      {selectedCriteria.map((cId) => {
-                        const meta = REPORT_INDICATOR_MAP.get(cId);
-                        if (meta?.level === 'MEMBER') {
-                          const indSdd =
-                            r.memberSdd?.indicatorSdd[cId] ??
-                            createSddCount(0, 0, r.indicatorCounts[cId] ?? 0);
-                          return renderSddCells(
-                            `${r.barangayGeoCode}-dyn-${cId}`,
-                            indSdd,
-                            'text-sky-300',
-                          );
-                        }
-                        return (
-                          <td
-                            key={cId}
-                            className="py-2 pl-2 text-right font-mono font-bold text-sky-300"
-                          >
-                            {(r.indicatorCounts[cId] ?? 0).toLocaleString()}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
-              </tbody>
-              {barangayRows.length > 0 && sddTotals && (
-                <tfoot>
-                  <tr className="border-t-2 border-slate-700 bg-slate-950/80 font-bold text-white">
-                    <td className="py-2.5 pr-3 whitespace-nowrap">
-                      MUNICIPAL TOTAL (SAN JOSE)
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono">
-                      {barangayRows
-                        .reduce((s, r) => s + r.totalHouseholds, 0)
-                        .toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-1.5 text-right font-mono">
-                      {sddTotals.population.total.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
-                      {sddTotals.population.male.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-1.5 text-right font-mono text-pink-300">
-                      {sddTotals.population.female.toLocaleString()}
-                    </td>
-                    {showUnspecCol && (
-                      <td className="py-2.5 px-1.5 text-right font-mono text-amber-300">
-                        {sddTotals.population.unspecified.toLocaleString()}
-                      </td>
-                    )}
-                    <td className="py-2.5 px-1.5 text-right font-mono">
-                      {sddTotals.sexRatio !== null
-                        ? sddTotals.sexRatio.toFixed(1)
-                        : 'N/A'}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-sky-300">
-                      {barangayRows
-                        .reduce((s, r) => s + r.matchingHouseholds, 0)
-                        .toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-rose-300">
-                      {barangayRows
-                        .reduce((s, r) => s + r.poorHouseholds, 0)
-                        .toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-emerald-300">
-                      {barangayRows
-                        .reduce((s, r) => s + r.fourPsHouseholds, 0)
-                        .toLocaleString()}
-                    </td>
-                    {[
-                      sddTotals.outOfSchoolYouth,
-                      sddTotals.seniorCitizens,
-                      sddTotals.pwd,
-                      sddTotals.soloParents,
-                      sddTotals.fisherfolk,
-                      sddTotals.farmer,
-                    ].map((sdd, idx) => (
-                      <React.Fragment key={`foot-${idx}`}>
-                        <td className="py-2.5 px-1.5 text-right font-mono">
-                          {sdd.total.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
-                          {sdd.male.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-1.5 text-right font-mono text-pink-300">
-                          {sdd.female.toLocaleString()}
-                        </td>
-                        {showUnspecCol && (
-                          <td className="py-2.5 px-1.5 text-right font-mono text-amber-300">
-                            {sdd.unspecified.toLocaleString()}
-                          </td>
-                        )}
-                      </React.Fragment>
-                    ))}
-                    {selectedCriteria.map((cId) => {
-                      const meta = REPORT_INDICATOR_MAP.get(cId);
-                      if (meta?.level === 'MEMBER') {
-                        const totM = barangayRows.reduce(
-                          (s, r) => s + (r.memberSdd?.indicatorSdd[cId]?.male ?? 0),
-                          0,
-                        );
-                        const totF = barangayRows.reduce(
-                          (s, r) =>
-                            s + (r.memberSdd?.indicatorSdd[cId]?.female ?? 0),
-                          0,
-                        );
-                        const totU = barangayRows.reduce(
-                          (s, r) =>
-                            s + (r.memberSdd?.indicatorSdd[cId]?.unspecified ?? 0),
-                          0,
-                        );
-                        const dynTot = totM + totF + totU;
-                        return (
-                          <React.Fragment key={`foot-dyn-${cId}`}>
-                            <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
-                              {dynTot.toLocaleString()}
-                            </td>
-                            <td className="py-2.5 px-1.5 text-right font-mono text-sky-300">
-                              {totM.toLocaleString()}
-                            </td>
-                            <td className="py-2.5 px-1.5 text-right font-mono text-pink-300">
-                              {totF.toLocaleString()}
-                            </td>
-                            {showUnspecCol && (
-                              <td className="py-2.5 px-1.5 text-right font-mono text-amber-300">
-                                {totU.toLocaleString()}
-                              </td>
-                            )}
-                          </React.Fragment>
-                        );
-                      }
-                      return (
-                        <td
-                          key={`foot-dyn-${cId}`}
-                          className="py-2.5 pl-2 text-right font-mono text-sky-300"
-                        >
-                          {barangayRows
-                            .reduce((s, r) => s + (r.indicatorCounts[cId] ?? 0), 0)
-                            .toLocaleString()}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                </tfoot>
-              )}
-            </table>
-          </div>
-        )}
-
-        {/* Table 2: HOUSEHOLD_ROSTER (All Roles + STAFF; Member Name column hidden for STAFF) */}
-        {reportType === 'HOUSEHOLD_ROSTER' && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                  <th className="pb-2.5 pr-3">Barangay & Sitio/Purok</th>
-                  <th className="pb-2.5 px-2">HUSN / HSN</th>
-                  {canViewMembers && (
-                    <th className="pb-2.5 px-2">Household Head</th>
-                  )}
-                  <th className="pb-2.5 px-2 text-right">HH Size</th>
-                  <th className="pb-2.5 px-2">Poverty & 4Ps</th>
-                  <th className="pb-2.5 px-2">
-                    {canViewMembers
-                      ? 'Matched CBMS Dimension Flags'
-                      : 'Matched Household-Level Flags'}
-                  </th>
-                  <th className="pb-2.5 px-2">Waiver (Col 122)</th>
-                  <th className="pb-2.5 pl-2 text-right">WGS84 Coordinates</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {householdRows.map((h) => (
-                  <tr key={h.id} className="hover:bg-slate-800/40">
-                    <td className="py-2.5 pr-3">
-                      <div className="font-semibold text-white">
-                        Brgy. {h.barangayName}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {h.sitioPurok} • {h.houseNumber}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2 font-mono text-[11px] text-slate-300">
-                      {h.husn} / {h.hsn}
-                    </td>
-                    {canViewMembers && (
-                      <td className="py-2.5 px-2 font-semibold text-slate-100">
-                        {h.headName}
-                      </td>
-                    )}
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-200">
-                      {h.hhSize} ({h.males}M / {h.females}F)
-                    </td>
-                    <td className="py-2.5 px-2">
-                      <div className="flex flex-wrap gap-1">
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                            h.poor
-                              ? 'bg-rose-500/20 text-rose-300'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {h.poor ? 'Poor HH' : 'Non-Poor'}
-                        </span>
-                        {h.fourPsBeneficiary && (
-                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                            4Ps
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2">
-                      <div className="flex flex-wrap gap-1">
-                        {h.matchedIndicators.slice(0, 5).map((indId) => (
-                          <span
-                            key={indId}
-                            className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300"
-                          >
-                            {REPORT_INDICATOR_MAP.get(indId)?.shortLabel ?? indId}
-                          </span>
-                        ))}
-                        {h.matchedIndicators.length > 5 && (
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                            +{h.matchedIndicators.length - 5} more
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2">
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                          h.waiverConsented
-                            ? 'bg-emerald-500/15 text-emerald-300'
-                            : 'bg-amber-500/15 text-amber-300'
-                        }`}
-                      >
-                        {h.waiverConsented ? 'Signed' : 'No Waiver'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pl-2 text-right font-mono text-[10px] text-slate-400">
-                      {h.longitude !== null && h.latitude !== null
-                        ? `${h.longitude.toFixed(5)}, ${h.latitude.toFixed(5)}`
-                        : 'N/A'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* Table 3: MEMBER_ROSTER (ADMIN, MUNICIPAL_STATISTICIAN, MPDC) */}
-        {reportType === 'MEMBER_ROSTER' && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                  <th className="pb-2.5 pr-3">Member Name (Line No.)</th>
-                  <th className="pb-2.5 px-2">Barangay & Sitio</th>
-                  <th className="pb-2.5 px-2">Sex / Age</th>
-                  <th className="pb-2.5 px-2">Relation</th>
-                  <th className="pb-2.5 px-2">Livelihood / Education</th>
-                  <th className="pb-2.5 px-2">Sectoral & Vulnerability Flags</th>
-                  <th className="pb-2.5 pl-2 text-right">HUSN</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {memberRows.map((m) => (
-                  <tr key={m.memberId} className="hover:bg-slate-800/40">
-                    <td className="py-2.5 pr-3">
-                      <span className="font-semibold text-white">
-                        {m.lastName}, {m.firstName}
-                      </span>
-                      <span className="ml-1.5 font-mono text-[10px] text-slate-500">
-                        #{m.lineNumber}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-2 text-slate-300">
-                      Brgy. {m.barangayName} •{' '}
-                      <span className="text-[10px] text-slate-400">
-                        {m.sitioPurok}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-2 font-mono text-slate-200 whitespace-nowrap">
-                      <span
-                        className={`mr-1.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                          m.sex === 'Male'
-                            ? 'bg-sky-500/20 text-sky-300'
-                            : m.sex === 'Female'
-                              ? 'bg-pink-500/20 text-pink-300'
-                              : 'bg-amber-500/20 text-amber-300'
-                        }`}
-                      >
-                        {m.sex}
-                      </span>
-                      {m.age} yrs
-                    </td>
-                    <td className="py-2.5 px-2 text-slate-300">
-                      {m.relationToHead}
-                    </td>
-                    <td className="py-2.5 px-2 text-sky-300">{m.occupation}</td>
-                    <td className="py-2.5 px-2">
-                      <div className="flex flex-wrap gap-1">
-                        {m.isOutOfSchoolYouth && (
-                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                            OSY
-                          </span>
-                        )}
-                        {m.isSeniorCitizen && (
-                          <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300">
-                            Senior (60+)
-                          </span>
-                        )}
-                        {m.isPwd && (
-                          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
-                            PWD
-                          </span>
-                        )}
-                        {m.isSoloParent && (
-                          <span className="rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-purple-300">
-                            Solo Parent
-                          </span>
-                        )}
-                        {m.isFisherfolk && (
-                          <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
-                            Fisherfolk
-                          </span>
-                        )}
-                        {m.isFarmer && (
-                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                            Farmer
-                          </span>
-                        )}
-                        {m.householdPoor && (
-                          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
-                            Poor HH
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 pl-2 text-right font-mono text-[11px] text-slate-400">
-                      {m.husn}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </div>
+    </>
   );
 };
